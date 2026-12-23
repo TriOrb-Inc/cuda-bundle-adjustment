@@ -28,6 +28,20 @@ namespace gpu
 
 void waitForKernelCompletion();
 
+// Changes coordinates only on constrained vertices. Keep the original LM system
+// intact for rejected steps, gain evaluation and landmark back-substitution.
+struct PoseConstraints
+{
+	GpuVec1i masks;
+	GpuPxPBlockVec basis, diagonal;
+	GpuPx1BlockVec state, initial, rhs, step;
+	void prepare(const GpuVec4d& q, const GpuVec3d& t, bool first);
+	void reduce(GpuHscBlockMat& H, GpuPx1BlockVec& b);
+	void solveDiagonal(const GpuPxPBlockVec& H, const GpuPx1BlockVec& b, GpuPx1BlockVec& x);
+	void recover(GpuPx1BlockVec& x);
+	void retract(GpuVec4d& q, GpuVec3d& t);
+};
+
 // Select the precision used for the landmark block inverse (default: double).
 void setSym3x3InvUseDouble(bool use_double);
 

@@ -420,6 +420,20 @@ public:
 		numExt_ = numExt;
 
 		numP_ = numP;
+		std::vector<int> masks(numP_, 0);
+		bool constrained = false;
+		for (int i = 0; i < numBody_; ++i)
+		{
+			const auto mask = verticesP_[i]->fixedDofMask;
+			if (mask > 0x3fU)
+				throw std::invalid_argument("invalid pose fixedDofMask");
+			masks[i] = static_cast<int>(mask);
+			constrained |= mask != 0;
+		}
+		if (constrained)
+			constraints_.masks.assign(numP_, masks.data());
+		else if (constraints_.masks.size())
+			constraints_.masks.resize(0);
 		numL_ = numL;
 		optimizeP_ = numP_ > 0;
 		optimizeL_ = numL_ > 0;
@@ -939,6 +953,8 @@ public:
 
 		d_qs_.upload(qs_.data());
 		d_ts_.upload(ts_.data());
+		if (constraints_.masks.size())
+			constraints_.prepare(d_qs_, d_ts_, true);
 		d_Xws_.upload(Xws_.data());
 
 		// upload edge information to device memory
@@ -1239,6 +1255,8 @@ public:
 
 	bool solve()
 	{
+		if (constraints_.masks.size())
+			constraints_.prepare(d_qs_, d_ts_, false);
 		if (optimizeP_ && optimizeL_)
 		{
 			trace_cuda_ba("solve begin: schur complement");
@@ -1283,6 +1301,8 @@ public:
 			{
 				gpu::convertFixedPointHsc(d_Hsc_int_ptr, d_Hsc_, d_Hsc_.nnz());
 			}
+			if (constraints_.masks.size())
+				constraints_.reduce(d_Hsc_, d_bsc_);
 			trace_cuda_ba("solve schur complement end");
 
 			const auto t1 = get_time_point();
@@ -1307,6 +1327,8 @@ public:
 			// Hll*Δxl = -bl - HplT*Δxp
 			////////////////////////////////////////////////////////////////////////////////////
 			trace_cuda_ba("solve schurComplementPost begin");
+			if (constraints_.masks.size())
+				constraints_.recover(d_xp_);
 			gpu::schurComplementPost(d_invHll_, d_bl_, d_Hpl_, d_xp_, d_xl_);
 			trace_cuda_ba("solve schurComplementPost end");
 
@@ -1317,7 +1339,10 @@ public:
 		// pose only optimization
 		else if (optimizeP_)
 		{
-			gpu::solveDiagonalSystem(d_Hpp_, d_bp_, d_xp_);
+			if (constraints_.masks.size())
+				constraints_.solveDiagonal(d_Hpp_, d_bp_, d_xp_);
+			else
+				gpu::solveDiagonalSystem(d_Hpp_, d_bp_, d_xp_);
 		}
 		// landmark only optimization
 		else
@@ -1343,6 +1368,8 @@ public:
 		{
 			gpu::updatePoses(d_xp_, d_qs_, d_ts_);
 		}
+		if (constraints_.masks.size())
+			constraints_.retract(d_qs_, d_ts_);
 		gpu::updateLandmarks(d_xl_, d_Xws_);
 
 		const auto t1 = get_time_point();
@@ -1595,6 +1622,7 @@ private:
 
 	// solution vectors
 	GpuVec1d d_solution_, d_solutionBackup_;
+	gpu::PoseConstraints constraints_;
 	GpuVec4d d_qs_;
 	GpuVec3d d_ts_, d_Xws_;
 

@@ -220,6 +220,8 @@ struct PoseVertex
 	bool fixed;              //!< if true, the state variables are fixed during optimization.
 	int id;                  //!< ID of the vertex.
 	int iP;                  //!< ID of the vertex (internally used).
+	// Bits 0..5 lock X, Y, Z, roll, pitch, yaw of the inverse (world-from-pose) transform.
+	unsigned int fixedDofMask = 0;
 	Set<BaseEdge*> edges;    //!< connected edges.
 	Set<RelativePoseEdge*> relativePoseEdges; //!< connected pose-pose relative prior edges.
 };
