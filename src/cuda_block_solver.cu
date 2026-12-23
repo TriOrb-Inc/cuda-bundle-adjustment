@@ -3300,5 +3300,7 @@ void setSym3x3InvUseDouble(bool use_double)
 	CUDA_CHECK(cudaMemcpyToSymbol(c_sym3x3InvUseDouble, &value, sizeof(int)));
 }
 
+#include "pose_constraints.cuh"
+
 } // namespace gpu
 } // namespace cuba

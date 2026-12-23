@@ -12,6 +12,8 @@
 
 ## 現状
 
+`pose_constraints.cuh` は世界座標の位置とZYXオイラー角の増分を、逆姿勢の左側から掛ける微小変換へ変換する行列 B を作る。固定成分の列は0とする。減衰項を加えた後に各ブロックを Bᵢᵀ Hᵢⱼ Bⱼ、右辺を Bᵢᵀ bᵢ に変換し、固定成分だけ単位対角を置く。解を元の座標に戻してランドマークの逆代入と利得計算に使う。試行姿勢は固定成分を初期値に保つ座標系で構成し、残差評価前に反映する。
+
 - CUDA kernel と host helper が同じ translation unit にあり、Thrust の `exclusive_scan` / `sort` / `gather` もこの file で呼びます。
 - `slam-core` 側 wrapper は solve 入口で `cudaSetDevice(0)` を呼びますが、Jetson AGX Thor のように driver / runtime の device context が不安定な host では、Thrust 側の host function でも thread-local device を握り直さないと `cudaErrorInvalidDevice` へ落ちることがあります。
 - reprojection edge の Jacobian は、従来の「post-extrinsics な `Xc` だけを見る近似式」から、per-edge extrinsics `R_ext` / `t_ext` を chain rule へ入れた正確な式へ更新しています。

@@ -199,3 +199,22 @@ The adaskit is an open-source project created by [Fixstars Corporation](https://
 
 ## License
 Apache License 2.0
+
+## Constraining individual pose components
+
+Set `PoseVertex::fixedDofMask` before `initialize()`. The six low bits lock
+X, Y, Z, roll, pitch and yaw respectively, in **world-from-pose** coordinates.
+The pose stored in the vertex is its inverse. For example, use
+`vertex.fixedDofMask = 0x1cU;` to optimize X, Y and yaw at the original
+height and tilt. The value may differ per vertex. A zero mask retains the
+unconstrained SE(3) update. Use `fixed = true` to remove an entire vertex
+from the active set. Rebuild C++ clients together with the library.
+
+The rotation chart is ZYX (yaw, pitch, roll), intended for motion away
+from the pitch singularities at ±90 degrees. Each LM trial solves only for
+the free coordinates and evaluates residuals at the constrained pose.
+Landmark and extrinsic variables retain their existing parameterizations.
+
+For a standalone build, enable `BUILD_TESTING` and run `ctest -R pose_dof_mask`
+in the build directory on a CUDA host. The test exercises all 64 masks in
+both pose-only and joint pose/landmark solves.
