@@ -132,7 +132,7 @@ public:
 	*/
 	virtual void clear() = 0;
 
-	/** @brief Returns the batch statistics.
+	/** @brief Returns the post-update statistics, one entry per LM iteration.
 	*/
 	virtual const BatchStatistics& batchStatistics() const = 0;
 
@@ -148,6 +148,11 @@ public:
 	/** @brief the destructor.
 	*/
 	virtual ~CudaBundleAdjustment();
+
+	/** @brief Returns the objective before the first LM update, or zero before optimization.
+	Iteration -1 identifies the initial state and does not count as an LM iteration.
+	*/
+	virtual const BatchInfo& initialStatistics() const = 0;
 };
 
 } // namespace cuba

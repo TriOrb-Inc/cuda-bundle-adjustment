@@ -132,6 +132,10 @@ void run(const bool joint, const unsigned int mask, const bool deterministic)
 	ba->setDeterministicAccum(deterministic);
 	ba->initialize();
 	ba->optimize(15);
+	const auto& before = ba->initialStatistics();
+	if (before.iteration != -1 || std::abs(before.chi2 - initial) > 1e-4 * initial ||
+		before.visualChi2 != before.chi2 || before.relativePoseChi2 != 0.0)
+		throw std::runtime_error("initial statistics do not match the input projections");
 	const double final = error(edges);
 	std::cout << "Squared reprojection error " << initial << " -> " << final << std::endl;
 	if (!(initial > 0.0 && final < 0.1 * initial))
