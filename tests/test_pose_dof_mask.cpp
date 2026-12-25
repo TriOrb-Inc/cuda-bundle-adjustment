@@ -89,7 +89,7 @@ void verifyPose(const PoseVertex& pose, const Coordinates& initial, const unsign
 	}
 }
 
-void run(const bool joint, const unsigned int mask)
+void run(const bool joint, const unsigned int mask, const bool deterministic)
 {
 	std::cout << "CUDA pose masks, " << (joint ? "joint Schur" : "pose only")
 		<< ", mask=" << mask << std::endl;
@@ -129,6 +129,7 @@ void run(const bool joint, const unsigned int mask)
 		}
 	}
 	const double initial = error(edges);
+	ba->setDeterministicAccum(deterministic);
 	ba->initialize();
 	ba->optimize(15);
 	const double final = error(edges);
@@ -146,8 +147,10 @@ int main()
 	{
 		for (unsigned int mask = 0; mask <= 0x3fU; ++mask)
 		{
-			run(false, mask);
-			run(true, mask);
+			run(false, mask, false);
+			run(true, mask, false);
+			run(false, mask, true);
+			run(true, mask, true);
 		}
 		return EXIT_SUCCESS;
 	}

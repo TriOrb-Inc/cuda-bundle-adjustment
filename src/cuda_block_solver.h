@@ -53,8 +53,7 @@ void findHschureMulBlockIndices(const GpuHplBlockMat& Hpl, const GpuHscBlockMat&
 // Option 4 Phase 3g: optional `chi_int` int64 buffer for deterministic final
 // reduction. When non-null, the helper zeroes the buffer, launches the kernel
 // with the int64 accumulator path, memcpys the result back to host, and
-// converts via `fromFixedPoint`. The legacy double `chi` buffer is still
-// zeroed/passed for backwards-compat inside the kernel. When null, the legacy
+// converts via `fromFixedPoint`. When null, the legacy
 // `atomicAdd(double*)` path is preserved bit-for-bit.
 Scalar computeActiveErrors(const GpuVec4d& qs, const GpuVec3d& ts, const GpuVec5d& cameras, const GpuVec3d& Xws,
 	const GpuVec2d& measurements, const GpuVec1d& omegas, const GpuVec2i& edge2PL,
@@ -82,7 +81,7 @@ Scalar computeRelativePosePriorErrors(const GpuVec4d& qs, const GpuVec3d& ts,
 // kernel routes the corresponding block / vector accumulations through a
 // fixed-point int64 atomicAdd path so the final values are bit-identical
 // across runs. The caller is responsible for (a) zeroing each buffer before
-// this call and (b) invoking the paired `convertFixedPoint*Range` /
+// this call and (b) invoking the paired `convertFixedPointSystem` /
 // `convertFixedPointHscDirect` helpers after the call to propagate slots
 // back into the double buffers. When null, the legacy `atomicAdd(double*)`
 // path is used, preserving the pre-Phase-2 behavior. Phase 3a adds
@@ -133,43 +132,10 @@ void constructRelativePosePriorQuadraticForm(const GpuVec4d& qs, const GpuVec3d&
 	long long* bp_int_raw = nullptr,
 	long long* HscDirect_int_raw = nullptr);
 
-// Option 4 Phase 2: copy the ext-range slots of a fixed-point int64 buffer
-// (`src_int`, sized identically to `Hpp.values()`) into the corresponding
-// double slots of `Hpp`. Only elements in `[numBody, numBody + numExt)` are
-// touched; body-pose slots are left untouched.
-void convertFixedPointHppExtRange(const long long* src_int,
-	GpuPxPBlockVec& Hpp, int numBody, int numExt);
-
-// Option 4 Phase 3a: same pattern for the PDIM-sized gradient vector `bp`.
-// `src_int` is sized identically to `bp.values()`. Only elements in
-// `[numBody, numBody + numExt)` are touched; body-pose slots are left
-// untouched.
-void convertFixedPointBpExtRange(const long long* src_int,
-	GpuPx1BlockVec& bp, int numBody, int numExt);
-
-// Option 4 Phase 3b: copy the body-range slots of a fixed-point int64 buffer
-// into the corresponding double slots of `Hpp` / `bp`. Only elements in
-// `[0, numBody)` are touched; ext-range slots are handled separately by the
-// *ExtRange helpers. When the deterministic path is active the caller
-// invokes both Body + Ext helpers after each `constructQuadraticForm()` to
-// cover the full `[0, numBody + numExt)` range.
-void convertFixedPointHppBodyRange(const long long* src_int,
-	GpuPxPBlockVec& Hpp, int numBody);
-
-void convertFixedPointBpBodyRange(const long long* src_int,
-	GpuPx1BlockVec& bp, int numBody);
-
-// Option 4 Phase 3c: copy the landmark-range slots of a fixed-point int64
-// buffer (`src_int`, sized identically to `Hll.values()` / `bl.values()`) into
-// the corresponding double slots. Touches `[0, numL)` slots — each block is
-// LDIM*LDIM scalars for Hll, LDIM scalars for bl. Landmark slots are disjoint
-// from Hpp / bp so these helpers can be called independently of the body /
-// ext helpers above.
-void convertFixedPointHllRange(const long long* src_int,
-	GpuLxLBlockVec& Hll, int numL);
-
-void convertFixedPointBlRange(const long long* src_int,
-	GpuLx1BlockVec& bl, int numL);
+// Each block row has one gradient entry and at least one Hessian entry.
+// The Hessian spans the entire launch, including any extrinsics.
+void convertFixedPointSystem(const long long* hessian, Scalar* H, int hessianSize,
+	const long long* gradient, Scalar* b, int gradientSize);
 
 // Option 4 Phase 3d: copy the full non-zero slot range of a fixed-point int64
 // buffer into the double `HscDirect` block matrix. HscDirect only receives

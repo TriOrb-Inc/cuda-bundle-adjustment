@@ -1084,10 +1084,6 @@ public:
 		// | HplT Hll ||Δxl|   |-bl|
 		////////////////////////////////////////////////////////////////////////////////////
 
-		d_Hpp_.fillZero();
-		d_Hll_.fillZero();
-			d_bp_.fillZero();
-			d_bl_.fillZero();
 			// Joint mode: ext Hpl slots use ACCUM_ATOMIC (multiple edges may share a dedup slot).
 			// We zero the entire Hpl nnz region so ext slots start at 0; body slots are safely
 			// overwritten by ASSIGN on every edge so the zero has no effect on them.
@@ -1112,6 +1108,12 @@ public:
 				d_Hpp_int_ext_ptr = d_Hpp_int_ext_.data();
 				d_bp_int_ext_ptr = d_bp_int_ext_.data();
 			}
+			else
+			{
+				// 固定小数点経路では変換カーネルが出力全体を上書きする。
+				d_Hpp_.fillZero();
+				d_bp_.fillZero();
+			}
 
 			// Phase 3c: deterministic Hll[iL] + bl[iL] accumulation. Gated by
 			// deterministicAccum_ && optimizeL_ && numL_>0 — this is independent
@@ -1129,6 +1131,12 @@ public:
 				d_bl_int_.fillZero();
 				d_Hll_int_ptr = d_Hll_int_.data();
 				d_bl_int_ptr = d_bl_int_.data();
+			}
+			else
+			{
+				// 固定小数点経路では変換カーネルが出力全体を上書きする。
+				d_Hll_.fillZero();
+				d_bl_.fillZero();
 			}
 
 			// Phase 3d: deterministic HscDirect[hscPESlot] accumulation. This
@@ -1175,22 +1183,13 @@ public:
 
 			if (useDetAccumP)
 			{
-				// Phase 3b: convert the body-range slots first. Joint ext slots
-				// are then converted separately; when extJoint_ is false numExt_
-				// is zero and these ext conversions are no-ops.
-				gpu::convertFixedPointHppBodyRange(d_Hpp_int_ext_ptr, d_Hpp_, numBody_);
-				gpu::convertFixedPointBpBodyRange(d_bp_int_ext_ptr, d_bp_, numBody_);
-				gpu::convertFixedPointHppExtRange(d_Hpp_int_ext_ptr, d_Hpp_, numBody_, numExt_);
-				gpu::convertFixedPointBpExtRange(d_bp_int_ext_ptr, d_bp_, numBody_, numExt_);
+				gpu::convertFixedPointSystem(d_Hpp_int_ext_ptr, d_Hpp_.values(), d_Hpp_.elemSize(),
+					d_bp_int_ext_ptr, d_bp_.values(), d_bp_.elemSize());
 			}
 			if (useDetAccumL)
 			{
-				// Phase 3c: propagate landmark-range slots [0, numL) back into
-				// the double Hll / bl buffers. Kept independent of useDetAccum
-				// above so landmark determinism can engage even when joint ext
-				// optimization is disabled.
-				gpu::convertFixedPointHllRange(d_Hll_int_ptr, d_Hll_, numL_);
-				gpu::convertFixedPointBlRange(d_bl_int_ptr, d_bl_, numL_);
+				gpu::convertFixedPointSystem(d_Hll_int_ptr, d_Hll_.values(), d_Hll_.elemSize(),
+					d_bl_int_ptr, d_bl_.values(), d_bl_.elemSize());
 			}
 			if (useDetAccumHsc)
 			{
@@ -1216,6 +1215,8 @@ public:
 		const auto t1 = get_time_point();
 		profItems_[PROF_ITEM_BUILD_SYSTEM] += get_duration(t0, t1);
 	}
+
+	bool deterministicAccum() const { return deterministicAccum_; }
 
 	void setDeterministicAccum(bool enabled)
 	{
@@ -1959,6 +1960,9 @@ public:
 		const double gain_threshold = cuda_ba_gain_threshold();
 		const double max_lambda = cuda_ba_max_lambda();
 		double previous_chi2 = -1;
+		double visualF = 0;
+		double relativePoseF = 0;
+		bool reuseErrors = false;
 
 		// Levenberg-Marquardt iteration
 		for (int iteration = 0; iteration < niterations; iteration++)
@@ -1967,12 +1971,11 @@ public:
 			if (iteration == 0)
 				solver_.buildStructure();
 
-			double visualF = 0;
-			double relativePoseF = 0;
-			const double iniF = solver_.computeErrors(&visualF, &relativePoseF);
-			F = iniF;
+			// 採用した試行の残差と投影点は、次の正規方程式の入力と同じ。
+			if (!reuseErrors)
+				F = solver_.computeErrors(&visualF, &relativePoseF);
 			trace_cuda_ba("optimize computeErrors end: iteration=" + std::to_string(iteration) +
-				", initial_error=" + std::to_string(iniF));
+				", initial_error=" + std::to_string(F));
 
 			solver_.buildSystem();
 			trace_cuda_ba("optimize buildSystem end: iteration=" + std::to_string(iteration));
@@ -2077,6 +2080,7 @@ public:
 					break;
 				}
 			}
+			reuseErrors = rho > 0 && solver_.deterministicAccum();
 			previous_chi2 = F;
 		}
 
