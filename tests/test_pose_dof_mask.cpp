@@ -89,6 +89,28 @@ void verifyPose(const PoseVertex& pose, const Coordinates& initial, const unsign
 	}
 }
 
+void verifyGroundTilt(bool deterministic)
+{
+	auto anchor = makePose(0, {}, true);
+	auto pose = makePose(1, {0, 0, 0, 0.03, -0.02, 1.1}, false);
+	cuba::RelativePoseEdge ground(&anchor, &pose, Eigen::Quaterniond::Identity(),
+		Vector3d::Zero(), 1e6, 8e6, 0x23);
+	cuba::LandmarkVertex point(0, Vector3d(0, 0, 5), true);
+	cuba::MonoEdge observation(project(pose, point.Xw), 1.0, &pose, &point);
+	auto ba = cuba::CudaBundleAdjustment::create();
+	ba->addPoseVertex(&anchor);
+	ba->addPoseVertex(&pose);
+	ba->addLandmarkVertex(&point);
+	ba->addMonocularEdge(&observation);
+	ba->addRelativePoseEdge(&ground);
+	ba->setDeterministicAccum(deterministic);
+	ba->initialize();
+	ba->optimize(1);
+	const auto result = coordinates(pose);
+	if (!(std::hypot(result[3], result[4]) < 0.003))
+		throw std::runtime_error("ground prior failed to reduce roll and pitch at nonzero yaw");
+}
+
 void run(const bool joint, const unsigned int mask, const bool deterministic)
 {
 	std::cout << "CUDA pose masks, " << (joint ? "joint Schur" : "pose only")
@@ -132,6 +154,10 @@ void run(const bool joint, const unsigned int mask, const bool deterministic)
 	ba->setDeterministicAccum(deterministic);
 	ba->initialize();
 	ba->optimize(15);
+	const auto& before = ba->initialStatistics();
+	if (before.iteration != -1 || std::abs(before.chi2 - initial) > 1e-4 * initial ||
+		before.visualChi2 != before.chi2 || before.relativePoseChi2 != 0.0)
+		throw std::runtime_error("initial statistics do not match the input projections");
 	const double final = error(edges);
 	std::cout << "Squared reprojection error " << initial << " -> " << final << std::endl;
 	if (!(initial > 0.0 && final < 0.1 * initial))
@@ -145,6 +171,8 @@ int main()
 {
 	try
 	{
+		verifyGroundTilt(false);
+		verifyGroundTilt(true);
 		for (unsigned int mask = 0; mask <= 0x3fU; ++mask)
 		{
 			run(false, mask, false);

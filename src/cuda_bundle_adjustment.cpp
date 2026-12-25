@@ -1946,6 +1946,7 @@ public:
 		gpu::setSym3x3InvUseDouble(cuda_ba_sym3x3_inv_use_double());
 		solver_.initialize(vertexMapP_, vertexMapL_, vertexMapE_, edges2D_, edges3D_, relativePoseEdges_, kernels_);
 
+		initialStats_ = { -1, 0, 0, 0 };
 		stats_.clear();
 	}
 
@@ -1974,8 +1975,12 @@ public:
 			// 採用した試行の残差と投影点は、次の正規方程式の入力と同じ。
 			if (!reuseErrors)
 				F = solver_.computeErrors(&visualF, &relativePoseF);
+			if (iteration == 0)
+				initialStats_ = { -1, F, visualF, relativePoseF };
 			trace_cuda_ba("optimize computeErrors end: iteration=" + std::to_string(iteration) +
-				", initial_error=" + std::to_string(F));
+				", initial_error=" + std::to_string(F) +
+				", visual=" + std::to_string(visualF) +
+				", relative=" + std::to_string(relativePoseF));
 
 			solver_.buildSystem();
 			trace_cuda_ba("optimize buildSystem end: iteration=" + std::to_string(iteration));
@@ -2041,7 +2046,9 @@ public:
 					", attempt=" + std::to_string(q) +
 					", Fhat=" + std::to_string(Fhat) +
 					", scale=" + std::to_string(scale) +
-					", rho=" + std::to_string(rho));
+					", rho=" + std::to_string(rho) +
+					", visual=" + std::to_string(visualFhat) +
+					", relative=" + std::to_string(relativePoseFhat));
 
 				if (rho > 0)
 				{
@@ -2100,7 +2107,13 @@ public:
 		edgeSet2D_.clear();
 		edgeSet3D_.clear();
 		relativePoseEdgeSet_.clear();
+		initialStats_ = { -1, 0, 0, 0 };
 		stats_.clear();
+	}
+
+	const BatchInfo& initialStatistics() const override
+	{
+		return initialStats_;
 	}
 
 	const BatchStatistics& batchStatistics() const override
@@ -2140,6 +2153,7 @@ private:
 	std::unordered_set<RelativePoseEdge*> relativePoseEdgeSet_;
 	RobustKernel kernels_[EDGE_TYPE_NUM];
 
+	BatchInfo initialStats_{ -1, 0, 0, 0 };
 	BatchStatistics stats_;
 	TimeProfile timeProfile_;
 	std::unordered_map<const BaseEdge*, double> chiSqs_;

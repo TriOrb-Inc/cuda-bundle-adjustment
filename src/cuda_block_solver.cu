@@ -2349,14 +2349,22 @@ __device__ inline void perturbRelativePosePriorPose(const Vec4d& q, const Vec3d&
 	q_out = q;
 	t_out = t;
 
-	Scalar delta[PDIM];
-	for (int i = 0; i < PDIM; ++i)
-		delta[i] = Scalar(0);
-	delta[dof] = step;
+	// A single-axis SE(3) perturbation is either a pure translation or
+	// a unit quaternion with one nonzero vector component.
+	if (dof >= 3)
+	{
+		t_out[dof - 3] += step;
+		return;
+	}
 
 	Vec4d expq;
 	Vec3d expt;
-	updateExp(delta, expq, expt);
+	for (int i = 0; i < 3; ++i)
+	{
+		expq[i] = i == dof ? sin(step * Scalar(0.5)) : Scalar(0);
+		expt[i] = Scalar(0);
+	}
+	expq[3] = cos(step * Scalar(0.5));
 	updatePose(expq, expt, q_out, t_out);
 }
 
