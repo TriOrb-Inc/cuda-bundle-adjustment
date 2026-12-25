@@ -41,6 +41,11 @@ Hpl slot が複数あるとき、その pair は Hschur の**対角** block へ�
 
 ## 実装上の判断
 
+- 姿勢とランドマークで共通の変換カーネルを使い、ヘッセ行列と勾配を一度に固定小数点から変換する。勾配の要素数は対応する正方ブロックの要素数以下なので、起動するスレッド数は行列側の要素数に合わせる。
+
+- 処理時間の計測では、BAのカーネルを投入する既定ストリームの完了を待つ。独立した非同期ストリームの終了は待たない。
+- 視覚誤差、相対姿勢誤差、LM法の更新量の評価では、集計先として選んだバッファだけをゼロで初期化する。
+
 - この repo では `prepareCudaThreadContext()` を追加し、Thrust 呼び出しや主要な host 側 CUDA entry point の直前で `cudaSetDevice(0)` を再実行します。
 - これは Thor で `parallel_for failed: cudaErrorInvalidDevice: invalid device ordinal` が出る経路を抑えるための局所対策です。
 - wrapper 側の prewarm と重複して見えても、submodule 内の host helper が別のタイミングで実行される以上、この file 側でも context を明示する方を優先します。

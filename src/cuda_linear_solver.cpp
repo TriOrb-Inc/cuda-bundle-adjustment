@@ -518,17 +518,17 @@ public:
 		return true;
 	}
 
-	bool factorize(SparseSquareMatrixCSR<T>& A)
+	bool factorize(const SparseSquareMatrixCSR<T>& A, const T* values)
 	{
 		cusolverStatus_t status = CUSOLVER_STATUS_SUCCESS;
 
 		if constexpr (is_value_type_32f<T>())
 			status = cusolverSpScsrcholFactor(handle_, A.size(), A.nnz(), A.desc(),
-				A.val(), A.rowPtr(), A.colInd(), info_, buffer_.data());
+				values, A.rowPtr(), A.colInd(), info_, buffer_.data());
 
 		if constexpr (is_value_type_64f<T>())
 			status = cusolverSpDcsrcholFactor(handle_, A.size(), A.nnz(), A.desc(),
-				A.val(), A.rowPtr(), A.colInd(), info_, buffer_.data());
+				values, A.rowPtr(), A.colInd(), info_, buffer_.data());
 
 		// The zero-pivot query alone is not a health check: cusolver can fail
 		// outright and still leave `info_` in a state that reports no zero pivot.
@@ -642,17 +642,11 @@ public:
 	{
 		trace_cuda_ba("linear factorize begin");
 		if (doOrdering)
-		{
 			permute(Acsr.nnz(), d_A, Acsr.val(), d_map);
-		}
-		else
-		{
-			cudaMemcpy(Acsr.val(), d_A, sizeof(Scalar) * Acsr.nnz(), cudaMemcpyDeviceToDevice);
-		}
 
 		// M = L * LT. LM retries factorization after increasing damping, so a
 		// successful retry must clear a numerical issue from the previous matrix.
-		information = cholesky.factorize(Acsr)
+		information = cholesky.factorize(Acsr, doOrdering ? Acsr.val() : d_A)
 			? Info::SUCCESS
 			: Info::NUMERICAL_ISSUE;
 		trace_cuda_ba("linear factorize end");

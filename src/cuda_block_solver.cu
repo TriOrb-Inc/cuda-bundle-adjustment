@@ -1169,7 +1169,7 @@ __global__ void constructQuadraticFormKernel(int nedges, const Vec3d* Xcs, const
 	//             not touched by the int64 path. The converter only propagates
 	//             the ext-dedup slots back to `Hpl.values()`.
 	// After the kernel, the caller propagates the covered ranges back to the
-	// double buffers via the matching `convertFixedPoint*Range` helpers.
+	// double buffers via the matching `convertFixedPointSystem` helpers.
 	// Remaining legacy atomic sites (Schur update) continue to use
 	// `atomicAdd(double*)` and will be migrated in Phase 3f+.
 	long long* Hpp_int_ext_raw = nullptr,
@@ -2007,7 +2007,7 @@ __global__ void solveDiagonalSystemKernel(int size, PxPBlockPtr Hpp, Px1BlockPtr
 void waitForKernelCompletion()
 {
 	prepareCudaThreadContext();
-	CUDA_CHECK(cudaDeviceSynchronize());
+	CUDA_CHECK(cudaStreamSynchronize(nullptr));
 }
 
 void exclusiveScan(const int* src, int* dst, int size)
@@ -2130,13 +2130,11 @@ Scalar computeActiveErrors_(const GpuVec4d& qs, const GpuVec3d& ts, const GpuVec
 	const Vec5d* d_edge_camera_ptr = edge_cameras.size() > 0
 		? static_cast<const Vec5d*>(edge_cameras) : nullptr;
 
-	// Option 4 Phase 3g: when `chi_int` is provided, route the final reduction
-	// through the deterministic int64 accumulator. The legacy `chi` double
-	// buffer is still zeroed/read for callers that haven't migrated (and as a
-	// no-op guard in case the kernel hits the double branch).
+	// Only the active accumulator is read by the reduction.
 	if (chi_int != nullptr)
 		CUDA_CHECK(cudaMemset(chi_int, 0, sizeof(long long)));
-	CUDA_CHECK(cudaMemset(chi, 0, sizeof(Scalar)));
+	else
+		CUDA_CHECK(cudaMemset(chi, 0, sizeof(Scalar)));
 	computeActiveErrorsKernel<MDIM, RK_TYPE><<<grid, block>>>(nedges, qs, ts, cameras, Xws, measurements, omegas,
 		edge2PL, q_exts, t_exts, d_dist_ptr, d_edge_camera_ptr, robustKernel, errors, Xcs, chi, chi_int);
 	CUDA_CHECK(cudaGetLastError());
@@ -2551,7 +2549,8 @@ Scalar computeRelativePosePriorErrors(const GpuVec4d& qs, const GpuVec3d& ts,
 	const int grid = divUp(nedges, block);
 	if (chi_int != nullptr)
 		CUDA_CHECK(cudaMemset(chi_int, 0, sizeof(long long)));
-	CUDA_CHECK(cudaMemset(chi, 0, sizeof(Scalar)));
+	else
+		CUDA_CHECK(cudaMemset(chi, 0, sizeof(Scalar)));
 	computeRelativePosePriorErrorsKernel<<<grid, block>>>(nedges, qs, ts, edge2P, measuredQs,
 		measuredTs, informations, residualMasks, robustKernelTypes, robustConfigs,
 		errors, chi, chi_int);
@@ -2975,133 +2974,25 @@ void addExtPrior(GpuPxPBlockVec& Hpp, int numBody, int numExt, Scalar lambda_rot
 	CUDA_CHECK(cudaGetLastError());
 }
 
-// Option 4 Phase 2: convert the ext-range slots of a fixed-point int64 Hpp
-// buffer into the double `Hpp` buffer. Slots `[numBody, numBody + numExt)` are
-// targeted; each slot spans `PDIM * PDIM` scalars so the element range is
-// `[numBody * PDIM * PDIM, (numBody + numExt) * PDIM * PDIM)`.
-//
-// Preconditions:
-//   * `src_int` is sized identically to `Hpp.values()` and was zeroed before
-//     the last accumulation kernel.
-//   * Double slots in the ext range were not written during accumulation
-//     (guaranteed because the kernel routes ext writes to the int64 buffer
-//     when the pointer is non-null).
-//
-// The conversion overwrites `Hpp.values()` in the ext range, which is safe
-// because the double buffer was left at zero there by the kernel.
-void convertFixedPointHppExtRange(const long long* src_int,
-	GpuPxPBlockVec& Hpp, int numBody, int numExt)
+// Each block row has one gradient entry and at least one Hessian entry.
+// The Hessian spans the entire launch, including any extrinsics.
+__global__ void convertFixedPointSystemKernel(const long long* hessian, Scalar* H, int hessianSize,
+	const long long* gradient, Scalar* b, int gradientSize)
 {
-	if (numExt <= 0 || src_int == nullptr)
-		return;
-	prepareCudaThreadContext();
-	constexpr int BLOCK_AREA = PDIM * PDIM;
-	const int n = numExt * BLOCK_AREA;
-	const int offset = numBody * BLOCK_AREA;
-	const int block = 256;
-	const int grid = divUp(n, block);
-	deterministic::fixedPointToDoubleKernel<<<grid, block>>>(
-		n, src_int + offset, Hpp.values() + offset);
-	CUDA_CHECK(cudaGetLastError());
+	const int i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (i < hessianSize)
+		H[i] = deterministic::fromFixedPoint(hessian[i]);
+	if (i < gradientSize)
+		b[i] = deterministic::fromFixedPoint(gradient[i]);
 }
 
-// Option 4 Phase 3a: copy the ext-range slots of a fixed-point int64 buffer
-// (`src_int`, sized identically to `bp.values()`, i.e. PDIM scalars per slot)
-// into the corresponding double slots of `bp`. Only elements in
-// `[numBody, numBody + numExt)` are touched; body-pose slots are left
-// untouched. Mirrors `convertFixedPointHppExtRange` but for the PDIM-sized
-// gradient vector.
-void convertFixedPointBpExtRange(const long long* src_int,
-	GpuPx1BlockVec& bp, int numBody, int numExt)
+void convertFixedPointSystem(const long long* hessian, Scalar* H, int hessianSize,
+	const long long* gradient, Scalar* b, int gradientSize)
 {
-	if (numExt <= 0 || src_int == nullptr)
-		return;
 	prepareCudaThreadContext();
-	constexpr int BLOCK_SIZE = PDIM;
-	const int n = numExt * BLOCK_SIZE;
-	const int offset = numBody * BLOCK_SIZE;
-	const int block = 256;
-	const int grid = divUp(n, block);
-	deterministic::fixedPointToDoubleKernel<<<grid, block>>>(
-		n, src_int + offset, bp.values() + offset);
-	CUDA_CHECK(cudaGetLastError());
-}
-
-// Option 4 Phase 3b: copy the body-range slots of a fixed-point int64 buffer
-// (`src_int`, sized identically to `Hpp.values()`) into the corresponding
-// double slots of `Hpp`. Only elements in `[0, numBody)` are touched;
-// ext-range slots are left untouched (they are handled separately by
-// `convertFixedPointHppExtRange`).
-void convertFixedPointHppBodyRange(const long long* src_int,
-	GpuPxPBlockVec& Hpp, int numBody)
-{
-	if (numBody <= 0 || src_int == nullptr)
-		return;
-	prepareCudaThreadContext();
-	constexpr int BLOCK_SIZE = PDIM * PDIM;
-	const int n = numBody * BLOCK_SIZE;
-	const int block = 256;
-	const int grid = divUp(n, block);
-	deterministic::fixedPointToDoubleKernel<<<grid, block>>>(
-		n, src_int, Hpp.values());
-	CUDA_CHECK(cudaGetLastError());
-}
-
-// Option 4 Phase 3b: copy the body-range slots of a fixed-point int64 buffer
-// (`src_int`, sized identically to `bp.values()`) into the corresponding
-// double slots of `bp`. Only elements in `[0, numBody)` are touched;
-// ext-range slots are left untouched.
-void convertFixedPointBpBodyRange(const long long* src_int,
-	GpuPx1BlockVec& bp, int numBody)
-{
-	if (numBody <= 0 || src_int == nullptr)
-		return;
-	prepareCudaThreadContext();
-	constexpr int BLOCK_SIZE = PDIM;
-	const int n = numBody * BLOCK_SIZE;
-	const int block = 256;
-	const int grid = divUp(n, block);
-	deterministic::fixedPointToDoubleKernel<<<grid, block>>>(
-		n, src_int, bp.values());
-	CUDA_CHECK(cudaGetLastError());
-}
-
-// Option 4 Phase 3c: copy the full landmark-range slots of a fixed-point int64
-// buffer into the double `Hll` buffer. Each slot spans `LDIM * LDIM` scalars,
-// so the element range is `[0, numL * LDIM * LDIM)`. `src_int` must be sized
-// identically to `Hll.values()` and zeroed prior to accumulation; the double
-// slots must not have been written directly during accumulation (kernel
-// branches to int64 when pointer is non-null).
-void convertFixedPointHllRange(const long long* src_int,
-	GpuLxLBlockVec& Hll, int numL)
-{
-	if (numL <= 0 || src_int == nullptr)
-		return;
-	prepareCudaThreadContext();
-	constexpr int BLOCK_AREA = LDIM * LDIM;
-	const int n = numL * BLOCK_AREA;
-	const int block = 256;
-	const int grid = divUp(n, block);
-	deterministic::fixedPointToDoubleKernel<<<grid, block>>>(
-		n, src_int, Hll.values());
-	CUDA_CHECK(cudaGetLastError());
-}
-
-// Option 4 Phase 3c: copy the full landmark-range slots of a fixed-point int64
-// buffer into the double `bl` buffer. Each slot spans `LDIM` scalars, so the
-// element range is `[0, numL * LDIM)`. Mirrors `convertFixedPointHllRange`.
-void convertFixedPointBlRange(const long long* src_int,
-	GpuLx1BlockVec& bl, int numL)
-{
-	if (numL <= 0 || src_int == nullptr)
-		return;
-	prepareCudaThreadContext();
-	constexpr int BLOCK_SIZE = LDIM;
-	const int n = numL * BLOCK_SIZE;
-	const int block = 256;
-	const int grid = divUp(n, block);
-	deterministic::fixedPointToDoubleKernel<<<grid, block>>>(
-		n, src_int, bl.values());
+	constexpr int block = 256;
+	convertFixedPointSystemKernel<<<divUp(hessianSize, block), block>>>(
+		hessian, H, hessianSize, gradient, b, gradientSize);
 	CUDA_CHECK(cudaGetLastError());
 }
 
@@ -3239,7 +3130,8 @@ Scalar computeScale(const GpuVec1d& x, const GpuVec1d& b, Scalar* scale, Scalar 
 	// `fromFixedPoint`. Otherwise preserve the legacy double path.
 	if (scale_int != nullptr)
 		CUDA_CHECK(cudaMemset(scale_int, 0, sizeof(long long)));
-	CUDA_CHECK(cudaMemset(scale, 0, sizeof(Scalar)));
+	else
+		CUDA_CHECK(cudaMemset(scale, 0, sizeof(Scalar)));
 	computeScaleKernel<<<grid, block>>>(x, b, scale, lambda, x.ssize(), scale_int);
 	CUDA_CHECK(cudaGetLastError());
 
