@@ -18,6 +18,7 @@ limitations under the License.
 #include "sym3x3_inv.cuh"
 
 #include <algorithm>
+#include <limits>
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
 #include <stdexcept>
@@ -2189,17 +2190,47 @@ Scalar computeActiveErrors(const GpuVec4d& qs, const GpuVec3d& ts, const GpuVec5
 	return func(qs, ts, cameras, Xws, measurements, omegas, edge2PL, q_exts, t_exts, empty_distortions, edge_cameras, kernel.delta, errors, Xcs, chi, chi_int);
 }
 
-__device__ inline Scalar relativePoseYaw(const Vec4d& quaternion)
+// Horizontal projection of the forward axis. Near vertical pitch both
+// the residual and its derivative must ignore the unobservable heading.
+struct Heading
 {
-	return atan2(Scalar(2) * (quaternion[3] * quaternion[2] +
-		quaternion[0] * quaternion[1]),
-		Scalar(1) - Scalar(2) * (quaternion[1] * quaternion[1] +
-		quaternion[2] * quaternion[2]));
-}
+	Scalar x, y;
+	static constexpr Scalar precision = std::numeric_limits<Scalar>::epsilon();
+
+	__device__ explicit Heading(const Vec4d& q)
+		: x(1 - 2 * (q[1] * q[1] + q[2] * q[2])),
+		  y(2 * (q[3] * q[2] + q[0] * q[1])) {}
+
+	__device__ Scalar squaredNorm() const { return x * x + y * y; }
+	__device__ bool valid() const { return squaredNorm() > precision; }
+};
 
 __device__ inline Scalar wrapRelativePoseAngle(Scalar angle)
 {
 	return atan2(sin(angle), cos(angle));
+}
+
+// T_from * inverse(T_to) maps a to-frame point into the from frame.
+__device__ inline void relativePosePrediction(const Vec4d& q_from, const Vec3d& t_from,
+	const Vec4d& q_to, const Vec3d& t_to, Vec4d& rotation, Vec3d& translation)
+{
+	Vec4d inverse;
+	conjugateQuaternion(q_to, inverse);
+	multiplyQuaternion(q_from, inverse, rotation);
+	normalizeQuaternion(rotation, rotation);
+	Vec3d rotated;
+	rotate(rotation, t_to, rotated);
+	for (int i = 0; i < 3; ++i)
+		translation[i] = t_from[i] - rotated[i];
+}
+
+__device__ inline Vec4d relativeRotationError(const Vec4d& measured, const Vec4d& predicted)
+{
+	Vec4d inverse, error;
+	conjugateQuaternion(measured, inverse);
+	multiplyQuaternion(inverse, predicted, error);
+	normalizeQuaternion(error, error);
+	return error;
 }
 
 __global__ void computeRelativePosePriorErrorsKernel(int nedges, const Vec4d* qs, const Vec3d* ts,
@@ -2219,31 +2250,10 @@ __global__ void computeRelativePosePriorErrorsKernel(int nedges, const Vec4d* qs
 	const Vec3d& t_from = ts[fromSlot];
 	const Vec3d& t_to = ts[toSlot];
 
-	Vec4d q_to_inv;
-	conjugateQuaternion(q_to, q_to_inv);
 	Vec4d predicted_q;
-	multiplyQuaternion(q_from, q_to_inv, predicted_q);
-	normalizeQuaternion(predicted_q, predicted_q);
-
-	Vec3d rotated_to_t;
-	rotate(predicted_q, t_to, rotated_to_t);
 	Vec3d predicted_t;
-	predicted_t[0] = t_from[0] - rotated_to_t[0];
-	predicted_t[1] = t_from[1] - rotated_to_t[1];
-	predicted_t[2] = t_from[2] - rotated_to_t[2];
-
-	Vec4d measured_inv;
-	conjugateQuaternion(measuredQs[iE], measured_inv);
-	Vec4d q_error;
-	multiplyQuaternion(measured_inv, predicted_q, q_error);
-	normalizeQuaternion(q_error, q_error);
-	if (q_error[3] < 0)
-	{
-		q_error[0] = -q_error[0];
-		q_error[1] = -q_error[1];
-		q_error[2] = -q_error[2];
-		q_error[3] = -q_error[3];
-	}
+	relativePosePrediction(q_from, t_from, q_to, t_to, predicted_q, predicted_t);
+	const Vec4d q_error = relativeRotationError(measuredQs[iE], predicted_q);
 
 	Vec6d error;
 	error[0] = Scalar(2) * q_error[0];
@@ -2258,8 +2268,10 @@ __global__ void computeRelativePosePriorErrorsKernel(int nedges, const Vec4d* qs
 		// planar odomはroll/pitch測定に依存せず、yaw差だけを正本にする。
 		error[0] = Scalar(0);
 		error[1] = Scalar(0);
-		error[2] = wrapRelativePoseAngle(
-			relativePoseYaw(predicted_q) - relativePoseYaw(measuredQs[iE]));
+		const Heading predicted(predicted_q), measured(measuredQs[iE]);
+		error[2] = predicted.valid() && measured.valid()
+			? wrapRelativePoseAngle(atan2(predicted.y, predicted.x) - atan2(measured.y, measured.x))
+			: Scalar(0);
 	}
 	errors[iE] = error;
 
@@ -2298,114 +2310,74 @@ __global__ void computeRelativePosePriorErrorsKernel(int nedges, const Vec4d* qs
 		atomicAdd(chi, weightedChi);
 }
 
-__device__ inline void evaluateRelativePosePriorError(const Vec4d& q_from, const Vec3d& t_from,
-	const Vec4d& q_to, const Vec3d& t_to, const Vec4d& measured_q, const Vec3d& measured_t,
-	int residualMask, Scalar* error)
+// The planar residual is atan2(R10, R00). Its derivative is undefined when
+// the forward axis is vertical. In that case it contributes no yaw update.
+__device__ inline void relativeYawJacobian(const Heading& predicted, const Heading& measured,
+	MatView3x3d R, Scalar* from, Scalar* to)
 {
-	Vec4d q_to_inv;
-	conjugateQuaternion(q_to, q_to_inv);
-	Vec4d predicted_q;
-	multiplyQuaternion(q_from, q_to_inv, predicted_q);
-	normalizeQuaternion(predicted_q, predicted_q);
-
-	Vec3d rotated_to_t;
-	rotate(predicted_q, t_to, rotated_to_t);
-	Vec3d predicted_t;
-	predicted_t[0] = t_from[0] - rotated_to_t[0];
-	predicted_t[1] = t_from[1] - rotated_to_t[1];
-	predicted_t[2] = t_from[2] - rotated_to_t[2];
-
-	Vec4d measured_inv;
-	conjugateQuaternion(measured_q, measured_inv);
-	Vec4d q_error;
-	multiplyQuaternion(measured_inv, predicted_q, q_error);
-	normalizeQuaternion(q_error, q_error);
-	if (q_error[3] < 0)
-	{
-		q_error[0] = -q_error[0];
-		q_error[1] = -q_error[1];
-		q_error[2] = -q_error[2];
-		q_error[3] = -q_error[3];
-	}
-
-	error[0] = Scalar(2) * q_error[0];
-	error[1] = Scalar(2) * q_error[1];
-	error[2] = Scalar(2) * q_error[2];
-	error[3] = predicted_t[0] - measured_t[0];
-	error[4] = predicted_t[1] - measured_t[1];
-	error[5] = predicted_t[2] - measured_t[2];
-	if (residualMask == 0x1c)
-	{
-		error[0] = Scalar(0);
-		error[1] = Scalar(0);
-		error[2] = wrapRelativePoseAngle(
-			relativePoseYaw(predicted_q) - relativePoseYaw(measured_q));
-	}
-}
-
-__device__ inline void perturbRelativePosePriorPose(const Vec4d& q, const Vec3d& t,
-	int dof, Scalar step, Vec4d& q_out, Vec3d& t_out)
-{
-	q_out = q;
-	t_out = t;
-
-	// A single-axis SE(3) perturbation is either a pure translation or
-	// a unit quaternion with one nonzero vector component.
-	if (dof >= 3)
-	{
-		t_out[dof - 3] += step;
+	if (!predicted.valid() || !measured.valid())
 		return;
-	}
-
-	Vec4d expq;
-	Vec3d expt;
-	for (int i = 0; i < 3; ++i)
+	const Scalar ratio = -R(2, 0) / predicted.squaredNorm();
+	const Scalar g[3] = {predicted.x * ratio, predicted.y * ratio, 1};
+	for (int col = 0; col < 3; ++col)
 	{
-		expq[i] = i == dof ? sin(step * Scalar(0.5)) : Scalar(0);
-		expt[i] = Scalar(0);
+		from[2 * PDIM + col] = g[col];
+		to[2 * PDIM + col] = -(g[0] * R(0, col) + g[1] * R(1, col) + R(2, col));
 	}
-	expq[3] = cos(step * Scalar(0.5));
-	updatePose(expq, expt, q_out, t_out);
 }
 
-__device__ inline void computeRelativePosePriorNumericalJacobian(const Vec4d& q_from,
-	const Vec3d& t_from, const Vec4d& q_to, const Vec3d& t_to, const Vec4d& measured_q,
-	const Vec3d& measured_t, int residualMask, bool perturb_from, Scalar* jacobian)
+// For left perturbations of the two endpoints, the rotation residual 2v
+// of q_measured^-1 q_predicted = (v,w) has derivatives
+// (wI - [v]x) R_measured^T and -(wI + [v]x).
+__device__ inline void relativeRotationJacobians(const Vec4d& measured, const Vec4d& predicted,
+	Scalar* from, Scalar* to)
 {
-	const Scalar eps_rot = Scalar(1e-6);
-	const Scalar eps_trans = Scalar(1e-6);
-	for (int dof = 0; dof < PDIM; ++dof)
+	const Vec4d q = relativeRotationError(measured, predicted);
+	Scalar skew[9], rotation[9];
+	MatView3x3d V(skew), M(rotation);
+	skew1(q[0], q[1], q[2], V);
+	quaternionToRotationMatrix(measured, M);
+	for (int row = 0; row < 3; ++row)
 	{
-		const Scalar eps = (dof < 3) ? eps_rot : eps_trans;
-		Vec4d q_from_plus = q_from;
-		Vec4d q_from_minus = q_from;
-		Vec4d q_to_plus = q_to;
-		Vec4d q_to_minus = q_to;
-		Vec3d t_from_plus = t_from;
-		Vec3d t_from_minus = t_from;
-		Vec3d t_to_plus = t_to;
-		Vec3d t_to_minus = t_to;
-
-		if (perturb_from)
+		for (int col = 0; col < 3; ++col)
 		{
-			perturbRelativePosePriorPose(q_from, t_from, dof, eps, q_from_plus, t_from_plus);
-			perturbRelativePosePriorPose(q_from, t_from, dof, -eps, q_from_minus, t_from_minus);
+			Scalar value = q[3] * M(col, row);
+			for (int k = 0; k < 3; ++k)
+				value -= V(row, k) * M(col, k);
+			from[row * PDIM + col] = value;
+			to[row * PDIM + col] = -V(row, col) - (row == col ? q[3] : Scalar(0));
 		}
-		else
-		{
-			perturbRelativePosePriorPose(q_to, t_to, dof, eps, q_to_plus, t_to_plus);
-			perturbRelativePosePriorPose(q_to, t_to, dof, -eps, q_to_minus, t_to_minus);
-		}
-
-		Scalar error_plus[PDIM];
-		Scalar error_minus[PDIM];
-		evaluateRelativePosePriorError(q_from_plus, t_from_plus, q_to_plus, t_to_plus,
-			measured_q, measured_t, residualMask, error_plus);
-		evaluateRelativePosePriorError(q_from_minus, t_from_minus, q_to_minus, t_to_minus,
-			measured_q, measured_t, residualMask, error_minus);
-		for (int row = 0; row < PDIM; ++row)
-			jacobian[row * PDIM + dof] = (error_plus[row] - error_minus[row]) / (Scalar(2) * eps);
 	}
+}
+
+// Left updates give exp(delta_from) * (R,t) * exp(-delta_to).
+// Differentiate the relative transform directly so precision does not
+// depend on the absolute coordinates of the endpoints.
+__device__ inline void relativePoseJacobians(const Vec4d& q_from, const Vec3d& t_from,
+	const Vec4d& q_to, const Vec3d& t_to, const Vec4d& measured, int mask,
+	Scalar* from, Scalar* to)
+{
+	Vec4d q;
+	Vec3d t;
+	relativePosePrediction(q_from, t_from, q_to, t_to, q, t);
+	Scalar rotation[9], skew[9];
+	MatView3x3d R(rotation), T(skew);
+	quaternionToRotationMatrix(q, R);
+	skew1(t[0], t[1], t[2], T);
+	for (int row = 0; row < 3; ++row)
+	{
+		for (int col = 0; col < 3; ++col)
+		{
+			const int offset = (row + 3) * PDIM + col;
+			from[offset] = -T(row, col);
+			from[offset + 3] = row == col ? Scalar(1) : Scalar(0);
+			to[offset + 3] = -R(row, col);
+		}
+	}
+	if (mask == 0x1c)
+		relativeYawJacobian(Heading(q), Heading(measured), R, from, to);
+	else
+		relativeRotationJacobians(measured, q, from, to);
 }
 
 __device__ inline void accumulateRelativePosePriorScalar(Scalar* values, long long* int_values,
@@ -2418,7 +2390,7 @@ __device__ inline void accumulateRelativePosePriorScalar(Scalar* values, long lo
 }
 
 __global__ void constructRelativePosePriorQuadraticFormKernel(int nedges,
-	const Vec4d* qs, const Vec3d* ts, const Vec4d* measuredQs, const Vec3d* measuredTs,
+	const Vec4d* qs, const Vec3d* ts, const Vec4d* measuredQs,
 	const Vec6d* errors, const Vec4i* edge2P, const Vec2d* informations,
 	const int* edge2Hsc, const int* residualMasks, const int* robustKernelTypes,
 	const Vec2d* robustConfigs, PxPBlockPtr Hpp, Px1BlockPtr bp, PxPBlockPtr HscDirect,
@@ -2437,12 +2409,10 @@ __global__ void constructRelativePosePriorQuadraticFormKernel(int nedges,
 	const Vec4d& q_to = qs[edge[1]];
 	const Vec3d& t_from = ts[edge[0]];
 	const Vec3d& t_to = ts[edge[1]];
-	Scalar jac_from[PDIM * PDIM];
-	Scalar jac_to[PDIM * PDIM];
-	computeRelativePosePriorNumericalJacobian(q_from, t_from, q_to, t_to,
-		measuredQs[iE], measuredTs[iE], residualMasks[iE], true, jac_from);
-	computeRelativePosePriorNumericalJacobian(q_from, t_from, q_to, t_to,
-		measuredQs[iE], measuredTs[iE], residualMasks[iE], false, jac_to);
+	Scalar jac_from[PDIM * PDIM] = {};
+	Scalar jac_to[PDIM * PDIM] = {};
+	relativePoseJacobians(q_from, t_from, q_to, t_to, measuredQs[iE], residualMasks[iE],
+		jac_from, jac_to);
 
 	Scalar info_diag[PDIM];
 	const int residualMask = residualMasks[iE];
@@ -2535,8 +2505,10 @@ __global__ void constructRelativePosePriorQuadraticFormKernel(int nedges,
 				Scalar value = Scalar(0);
 				for (int k = 0; k < PDIM; ++k)
 					value += row_jac[k * PDIM + row] * info_diag[k] * col_jac[k * PDIM + col];
+				// The upper Schur block is column-major and need not be symmetric.
+				const int offset = col * PDIM + row;
 				accumulateRelativePosePriorScalar(hsc_block, HscDirect_int_raw,
-					row * PDIM + col, hscSlot * PDIM * PDIM + row * PDIM + col, value);
+					offset, hscSlot * PDIM * PDIM + offset, value);
 			}
 		}
 	}
@@ -2577,7 +2549,7 @@ Scalar computeRelativePosePriorErrors(const GpuVec4d& qs, const GpuVec3d& ts,
 }
 
 void constructRelativePosePriorQuadraticForm(const GpuVec4d& qs, const GpuVec3d& ts,
-	const GpuVec4d& measuredQs, const GpuVec3d& measuredTs, const GpuVec6d& errors,
+	const GpuVec4d& measuredQs, const GpuVec3d& /*measuredTs*/, const GpuVec6d& errors,
 	const GpuVec4i& edge2P, const GpuVec2d& informations, const GpuVec1i& edge2Hsc,
 	const GpuVec1i& residualMasks, const GpuVec1i& robustKernelTypes,
 	const GpuVec2d& robustConfigs,
@@ -2591,7 +2563,7 @@ void constructRelativePosePriorQuadraticForm(const GpuVec4d& qs, const GpuVec3d&
 	const int block = 256;
 	const int grid = divUp(nedges, block);
 	constructRelativePosePriorQuadraticFormKernel<<<grid, block>>>(nedges, qs, ts, measuredQs,
-		measuredTs, errors, edge2P, informations, edge2Hsc, residualMasks,
+		errors, edge2P, informations, edge2Hsc, residualMasks,
 		robustKernelTypes, robustConfigs, Hpp, bp, HscDirect,
 		Hpp_int_raw, bp_int_raw, HscDirect_int_raw);
 	CUDA_CHECK(cudaGetLastError());
