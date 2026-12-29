@@ -1905,6 +1905,57 @@ __global__ void syncExtSolutionToPerEdgeKernel(int nedges, const Vec4d* qs, cons
 	t_exts[iE] = ts[iPExt];
 }
 
+constexpr Scalar depthEpsilon = std::numeric_limits<Scalar>::epsilon();
+// The most violated front plane selects a single constraint per point. A tie
+// uses the edge index, so execution order cannot affect the selected view.
+__global__ void selectDepthPlane(int edges, int activePoints, Scalar minDepth,
+	const Vec4d* qs, const Vec3d* ts, const Vec2i* edge2PL,
+	const Vec4d* rotations, const Vec3d* translations, const Vec3d* points,
+	unsigned long long* planes)
+{
+	const int e = blockIdx.x * blockDim.x + threadIdx.x;
+	if (e >= edges) return;
+	const int p = edge2PL[e][0], l = edge2PL[e][1];
+	if (l >= activePoints) return;
+	Vec3d body, camera;
+	projectW2C(qs[p], ts[p], points[l], body);
+	applyExtrinsics(rotations[e], translations[e], body, camera);
+	if (!(camera[2] < minDepth)) return;
+	const auto rank = static_cast<unsigned long long>(__float_as_uint(float(minDepth - camera[2])));
+	atomicMax(planes + l, (rank << 32) | static_cast<unsigned>(e));
+}
+
+// Minimize the damped point quadratic under n^T X + t = minDepth.
+// Use the same inverse Hessian as the Schur solve, leaving the pose step intact.
+__global__ void projectDepthPlane(int count, Scalar minDepth, const unsigned long long* planes,
+	const Vec4d* qs, const Vec3d* ts, const Vec2i* edge2PL, const Vec4d* rotations,
+	const Vec3d* translations, LxLBlockPtr inverse, Vec3d* points)
+{
+	const int l = blockIdx.x * blockDim.x + threadIdx.x;
+	if (l >= count || !planes[l]) return;
+	const int e = static_cast<unsigned>(planes[l]);
+	const int p = edge2PL[e][0];
+	Vec4d q, ext;
+	conjugateQuaternion(rotations[e], ext);
+	conjugateQuaternion(qs[p], q);
+	Vec3d z, axis, n, direction, body, camera;
+	z[0] = z[1] = 0;
+	z[2] = 1;
+	rotate(ext, z, axis);
+	rotate(q, axis, n);
+	MatMulVec<3, 3>(inverse.at(l), n.data, direction.data);
+	const Scalar curvature = n[0] * direction[0] + n[1] * direction[1] + n[2] * direction[2];
+	if (!(curvature > 0)) return;
+	projectW2C(qs[p], ts[p], points[l], body);
+	applyExtrinsics(rotations[e], translations[e], body, camera);
+	// Leave room for cancellation in R*X+t when the host reprojects in double.
+	const Scalar roundoff = 8 * depthEpsilon
+		* (norm(points[l]) + norm(ts[p]) + norm(translations[e]) + minDepth);
+	const Scalar amount = (minDepth + roundoff - camera[2]) / curvature;
+	for (int i = 0; i < 3; ++i)
+		points[l][i] += amount * direction[i];
+}
+
 __global__ void updateLandmarksKernel(int size, Lx1BlockPtr xl, Vec3d* Xws)
 {
 	const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -3084,6 +3135,22 @@ void syncExtSolutionToPerEdge(const GpuVec4d& qs, const GpuVec3d& ts,
 	const int grid = divUp(nedges, block);
 	syncExtSolutionToPerEdgeKernel<<<grid, block>>>(nedges, qs.data(), ts.data(),
 		edge2ExtIP.data(), q_exts.data(), t_exts.data());
+	CUDA_CHECK(cudaGetLastError());
+}
+
+void projectMonocularDepth(Scalar minDepth, const GpuVec4d& qs, const GpuVec3d& ts,
+	const GpuVec2i& edges, const GpuVec4d& rotations, const GpuVec3d& translations,
+	const GpuLxLBlockVec& inverse, GpuVec3d& points, GpuVec<unsigned long long>& planes)
+{
+	if (!edges.size() || !inverse.size()) return;
+	planes.resize(inverse.size());
+	planes.fillZero();
+	const int block = 256;
+	selectDepthPlane<<<divUp(edges.size(), block), block>>>(edges.size(), inverse.size(), minDepth,
+		qs, ts, edges, rotations, translations, points, planes);
+	CUDA_CHECK(cudaGetLastError());
+	projectDepthPlane<<<divUp(inverse.size(), block), block>>>(inverse.size(), minDepth, planes,
+		qs, ts, edges, rotations, translations, inverse, points);
 	CUDA_CHECK(cudaGetLastError());
 }
 

@@ -153,6 +153,24 @@ public:
 	Iteration -1 identifies the initial state and does not count as an LM iteration.
 	*/
 	virtual const BatchInfo& initialStatistics() const = 0;
+
+	/** @brief Limit landmark steps approaching a monocular camera during joint BA.
+	@param depth Finite, nonnegative camera-space Z in scene units. Zero (default)
+	leaves the step unchanged. Throws std::invalid_argument for invalid values.
+	Only the most violated view per free point is projected on each trial.
+	This does not guarantee feasibility in every view.
+	*/
+	virtual void setMinimumMonocularDepth(double depth) = 0;
+
+	/** @brief Limit movement of body centers during optimization.
+	@param metres Finite nonnegative limit on mean world-space displacement from
+	the start of optimize(). Zero (default) disables the check. Only active
+	bodies moving more than 1e-9 m or turning more than 1e-9 degrees count.
+	An excessive first step is retried with more damping. Later violations
+	stop the solve at the last accepted state.
+	@throws std::invalid_argument for negative or nonfinite limits.
+	*/
+	virtual void setMaxMeanPoseDisplacement(double metres) = 0;
 };
 
 } // namespace cuba

@@ -182,6 +182,12 @@ static constexpr double kExtPriorLambdaTrans = 1.0e8;
 static constexpr double kExtMaxTranslationPerIter = 0.0005;      // 0.5 mm
 static constexpr double kExtMaxRotationPerIter = 0.0017453292519943296;  // 0.1 deg in rad
 
+struct BodyPose
+{
+	Eigen::Vector3d center;
+	Eigen::Quaterniond rotation;
+};
+
 using VertexMapP = std::map<int, VertexP*>;
 using VertexMapL = std::map<int, VertexL*>;
 using VertexMapE = std::map<int, ExtrinsicsVertex*>;
@@ -1354,7 +1360,7 @@ public:
 		return true;
 	}
 
-	void update()
+	void update(Scalar minimumDepth)
 	{
 		const auto t0 = get_time_point();
 
@@ -1372,6 +1378,12 @@ public:
 		if (constraints_.masks.size())
 			constraints_.retract(d_qs_, d_ts_);
 		gpu::updateLandmarks(d_xl_, d_Xws_);
+		if (minimumDepth > 0 && optimizeP_ && optimizeL_)
+		{
+			syncExtSolutionToPerEdge();
+			gpu::projectMonocularDepth(minimumDepth, d_qs_, d_ts_, d_edge2PL2D_,
+				d_q_exts_2D_, d_t_exts_2D_, d_invHll_, d_Xws_, depthPlanes_);
+		}
 
 		const auto t1 = get_time_point();
 		profItems_[PROF_ITEM_UPDATE] += get_duration(t0, t1);
@@ -1396,6 +1408,48 @@ public:
 	void pop()
 	{
 		d_solutionBackup_.copyTo(d_solution_);
+	}
+
+	// Body-from-world stores t = -R C. Read both the seed and the trial
+	// at solver precision before computing world-space centers in double.
+	BodyPose bodyPose(size_t i) const
+	{
+		Eigen::Quaterniond q;
+		Eigen::Vector3d t;
+		qs_[i].copyTo(q.coeffs().data());
+		ts_[i].copyTo(t.data());
+		q.normalize();
+		return {q.conjugate() * (-t), q};
+	}
+
+	std::vector<BodyPose> bodyPoses() const
+	{
+		std::vector<BodyPose> poses(numBody_);
+		for (size_t i = 0; i < poses.size(); ++i)
+			poses[i] = bodyPose(i);
+		return poses;
+	}
+
+	// The active body slots precede all extrinsics and fixed poses. Reuse the
+	// host pose buffers without downloading landmarks or touching user vertices.
+	double meanPoseDisplacement(const std::vector<BodyPose>& initial)
+	{
+		d_qs_.download(qs_.data());
+		d_ts_.download(ts_.data());
+		double sum = 0;
+		size_t moving = 0;
+		for (size_t i = 0; i < initial.size(); ++i)
+		{
+			const auto pose = bodyPose(i);
+			const double delta = (pose.center - initial[i].center).norm();
+			// A pure rotation is a changed pose with zero translation.
+			constexpr double stationaryRadians = 1e-9 * 3.141592653589793 / 180;
+			if (delta <= 1e-9 && pose.rotation.angularDistance(initial[i].rotation) <= stationaryRadians)
+				continue;
+			sum += delta;
+			++moving;
+		}
+		return moving ? sum / moving : 0;
 	}
 
 	void finalize()
@@ -1736,6 +1790,7 @@ private:
 		// Size == numP_ * PDIM.
 		DeviceBuffer<long long> d_bsc_int_;
 	GpuLxLBlockVec d_invHll_;
+	GpuVec<unsigned long long> depthPlanes_;
 	GpuPxLBlockVec d_Hpl_invHll_;
 	GpuVec3i d_HscMulBlockIds_;
 
@@ -1935,6 +1990,20 @@ public:
 		kernels_[IntCast(edgeType)] = RobustKernel(IntCast(kernelType), delta);
 	}
 
+	void setMinimumMonocularDepth(double depth) override
+	{
+		if (!std::isfinite(depth) || depth < 0 || depth > std::numeric_limits<Scalar>::max())
+			throw std::invalid_argument("Invalid minimum monocular depth");
+		minimumMonocularDepth_ = static_cast<Scalar>(depth);
+	}
+
+	void setMaxMeanPoseDisplacement(double metres) override
+	{
+		if (!std::isfinite(metres) || metres < 0)
+			throw std::invalid_argument("Invalid maximum mean pose displacement");
+		maxMeanPoseDisplacement_ = metres;
+	}
+
 	void setDeterministicAccum(bool enabled) override
 	{
 		solver_.setDeterministicAccum(enabled);
@@ -1964,6 +2033,8 @@ public:
 		double visualF = 0;
 		double relativePoseF = 0;
 		bool reuseErrors = false;
+		const auto initialPoses = maxMeanPoseDisplacement_ > 0
+			? solver_.bodyPoses() : std::vector<BodyPose>{};
 
 		// Levenberg-Marquardt iteration
 		for (int iteration = 0; iteration < niterations; iteration++)
@@ -2033,7 +2104,7 @@ public:
 					continue;
 				}
 
-				solver_.update();
+				solver_.update(minimumMonocularDepth_);
 				trace_cuda_ba("optimize update end: iteration=" + std::to_string(iteration) +
 					", attempt=" + std::to_string(q));
 
@@ -2049,6 +2120,11 @@ public:
 					", rho=" + std::to_string(rho) +
 					", visual=" + std::to_string(visualFhat) +
 					", relative=" + std::to_string(relativePoseFhat));
+
+				// Before any accepted step, let LM retry with higher damping.
+				// Later, reject once and stop at the last accepted state.
+				if (rho > 0 && !initialPoses.empty() && exceedsPoseLimit(initialPoses, iteration))
+					rho = iteration == 0 ? -1 : 0;
 
 				if (rho > 0)
 				{
@@ -2138,10 +2214,22 @@ public:
 
 private:
 
+	bool exceedsPoseLimit(const std::vector<BodyPose>& initial, int iteration)
+	{
+		const double mean = solver_.meanPoseDisplacement(initial);
+		if (mean <= maxMeanPoseDisplacement_) return false;
+		trace_cuda_ba("optimize displacement limit reached: iteration=" + std::to_string(iteration) +
+			", mean_displacement=" + std::to_string(mean) +
+			", limit=" + std::to_string(maxMeanPoseDisplacement_));
+		return true;
+	}
+
 	static inline double attenuation(double x) { return 1 - std::pow(2 * x - 1, 3); }
 	static inline double clamp(double v, double lo, double hi) { return std::max(lo, std::min(v, hi)); }
 
 	CudaBlockSolver solver_;
+	Scalar minimumMonocularDepth_ = 0;
+	double maxMeanPoseDisplacement_ = 0;
 	VertexMapP vertexMapP_;
 	VertexMapL vertexMapL_;
 	VertexMapE vertexMapE_;

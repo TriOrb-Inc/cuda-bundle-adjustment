@@ -249,6 +249,10 @@ void schurComplementPost(const GpuLxLBlockVec& invHll, const GpuLx1BlockVec& bl,
 // Legacy entry point: body-only update (Default OFF path).
 void updatePoses(const GpuPx1BlockVec& xp, GpuVec4d& qs, GpuVec3d& ts);
 
+void projectMonocularDepth(Scalar minDepth, const GpuVec4d& qs, const GpuVec3d& ts,
+	const GpuVec2i& edges, const GpuVec4d& rotations, const GpuVec3d& translations,
+	const GpuLxLBlockVec& inverse, GpuVec3d& points, GpuVec<unsigned long long>& planes);
+
 void updateLandmarks(const GpuLx1BlockVec& xl, GpuVec3d& Xws);
 
 // Option 4 Phase 3g: when `scale_int` is non-null, the helper reduces into a

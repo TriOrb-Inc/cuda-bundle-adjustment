@@ -39,6 +39,26 @@ ba_kitti_00.json|1332|133383|561116|11.9|1.23
 
 **P**: number of poses, **L**: number of landmarks, **E**: number of edges
 
+## Monocular depth in joint optimization
+
+Call `setMinimumMonocularDepth(depth)` to limit steps that bring a free landmark
+too close to an observing camera. The value is camera-space Z in scene units.
+The default of zero leaves the step unchanged. Each joint pose/landmark trial
+projects the point onto the most violated camera plane using its damped local
+quadratic. Other views can still violate the bound, so validate the final map
+against the observations used by your application.
+
+## Limiting pose displacement
+
+Call `setMaxMeanPoseDisplacement(metres)` before `optimize()` to limit the
+mean distance traveled by body centers from their starting world positions.
+Only active bodies moving more than 1e-9 m or turning more than 1e-9 degrees
+count. Fixed poses and camera extrinsics are excluded. When the first step
+exceeds the limit, LM retries with more damping on the same graph. Once a
+step has been accepted, an improving trial above the limit ends the solve
+and restores the last accepted poses and landmarks. The final statistics
+describe the restored state. Zero (default) disables the check.
+
 ## Limitations
 Some features supported in g2o are currently simplified or not implemented.
 
