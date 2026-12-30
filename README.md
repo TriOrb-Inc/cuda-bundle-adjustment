@@ -39,6 +39,29 @@ ba_kitti_00.json|1332|133383|561116|11.9|1.23
 
 **P**: number of poses, **L**: number of landmarks, **E**: number of edges
 
+## Shared monocular intrinsics
+
+Register a fixed `ExtrinsicsVertex` for each physical camera, set its
+`intrinsics` to `{fx, fy, cx, cy, k1, k2, k3, k4}`, and connect all observations
+from that camera through `MonoEdge::vertexE`. Set `intrinsicDofs` before
+`initialize()` to choose which parameters to estimate with the body poses
+and landmarks.
+
+| `intrinsicDofs` | Parameters updated per camera |
+| --- | --- |
+| 0 (default) | None. The usual edge or pose calibration applies. |
+| 2 | Principal point `cx, cy` |
+| 3 | Principal point and one focal correction in pixels, preserving `fx - fy` |
+| 4 | Principal point and independent focal lengths `fx, fy` |
+| 8 | All four above plus Kannala–Brandt coefficients `k1…k4` |
+
+When calibration is enabled, the solver reads `intrinsics` from the camera
+vertex and writes the result back to it. Use the same nonzero setting for
+all cameras being calibrated, fixed camera transforms, only monocular
+observations, and at least one free landmark. An all-zero distortion
+vector selects the pinhole model, which does not support mode 8.
+See `tests/test_shared_intrinsics.cpp` for a two-camera example.
+
 ## Monocular depth in joint optimization
 
 Call `setMinimumMonocularDepth(depth)` to limit steps that bring a free landmark

@@ -84,13 +84,14 @@ void HschurSparseBlockMatrix::constructFromVerticesAndRelativeEdges(
 			const auto vP = e->poseVertex();
 			if (!vP->fixed)
 				indices.push_back(vP->iP);
-			// Joint ext mode: each edge's ext vertex (if unfixed) also contributes
-			// a row/col in Hschur so body-ext and ext-ext cross blocks are allocated.
-			// The legacy path (extrinsicsVertex returns nullptr or vE->fixed==true)
-			// naturally skips this branch and keeps byte-identical behavior.
+			// A fixed camera transform can still carry variable intrinsics.
 			const auto vE = e->extrinsicsVertex();
-			if (vE != nullptr && !vE->fixed && vE->iP >= 0)
+			if (vE != nullptr && vE->iP >= 0)
+			{
 				indices.push_back(vE->iP);
+				if (vE->intrinsicDofs == 8)
+					indices.push_back(vE->iP + 1);
+			}
 		}
 
 		std::sort(std::begin(indices), std::end(indices));
@@ -184,23 +185,23 @@ void HschurSparseBlockMatrix::constructFromVerticesAndRelativeEdges(
 		{
 			const auto vP = e->poseVertex();
 			const auto vE = e->extrinsicsVertex();
-			if (vP == nullptr || vE == nullptr)
+			if (!vP || !vE || vE->iP < 0)
 				continue;
-			if (vP->fixed || vE->fixed)
-				continue;
-			if (vP->iP < 0 || vE->iP < 0 || vP->iP == vE->iP)
-				continue;
-
-			const int rowId = std::min(vP->iP, vE->iP);
-			const int colId = std::max(vP->iP, vE->iP);
-			if (rowId < 0 || colId >= bcols_)
-				continue;
-
-			uint8_t* ptrMap = map.data() + rowId * bcols_;
-			if (!ptrMap[colId])
+			const auto addDirect = [&](int row, int col) {
+				if (row < 0 || row >= col || col >= bcols_)
+					return;
+				auto& present = map[row * bcols_ + col];
+				if (!present)
+					blockpos.push_back({ row, col });
+				present = 1;
+			};
+			if (!vP->fixed)
+				addDirect(vP->iP, vE->iP);
+			if (vE->intrinsicDofs == 8)
 			{
-				blockpos.push_back({ rowId, colId });
-				ptrMap[colId] = 1;
+				addDirect(vE->iP, vE->iP + 1);
+				if (!vP->fixed)
+					addDirect(vP->iP, vE->iP + 1);
 			}
 		}
 	}
