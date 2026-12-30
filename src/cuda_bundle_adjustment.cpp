@@ -224,6 +224,18 @@ static Vec5d vectorize(const CameraParams& camera)
 	return v;
 }
 
+static bool validCalibration(const ExtrinsicsVertex& camera)
+{
+	const int n = camera.intrinsicDofs;
+	const auto& values = camera.intrinsics;
+	const auto finite = [](double value) { return std::isfinite(ScalarCast(value)); };
+	const auto nonzero = [](double value) { return ScalarCast(value) != 0; };
+	return camera.fixed && (n == 2 || n == 3 || n == 4 || n == 8) &&
+		ScalarCast(values[0]) > 0 && ScalarCast(values[1]) > 0 &&
+		std::all_of(values.begin(), values.end(), finite) &&
+		(n != 8 || std::any_of(values.begin() + 4, values.end(), nonzero));
+}
+
 /** @brief Implementation of Block solver.
 */
 class CudaBlockSolver
@@ -256,6 +268,7 @@ public:
 		baseEdges_.clear();
 		qs_.clear();
 		ts_.clear();
+		cameras_.clear();
 		Xws_.clear();
 		measurements2D_.clear();
 		measurements3D_.clear();
@@ -375,7 +388,19 @@ public:
 		}
 
 		numBody_ = numP;
-		extJoint_ = is_joint_ext_optimization_enabled();
+		intrinsicDofs_ = 0;
+		distortionHpl_.clear();
+		initialIntrinsics_.clear();
+		for (const auto& [id, camera] : vertexMapE)
+		{
+			if (!camera || !camera->intrinsicDofs) continue;
+			const int n = camera->intrinsicDofs;
+			if (!validCalibration(*camera) ||
+				(intrinsicDofs_ && n != intrinsicDofs_) || !edgeSet3D.empty() || numL == 0)
+				throw std::invalid_argument("invalid shared monocular calibration graph");
+			intrinsicDofs_ = n;
+		}
+		extJoint_ = intrinsicDofs_ || is_joint_ext_optimization_enabled();
 		verticesEJoint_.clear();
 
 		// Reset iP on every ext vertex so subsequent kernels can quickly detect
@@ -396,7 +421,9 @@ public:
 			for (const auto& [id, vertexE] : vertexMapE)
 			{
 				if (vertexE == nullptr) continue;
-				if (vertexE->fixed) continue;
+				if (intrinsicDofs_ && !vertexE->fixed)
+					throw std::invalid_argument("shared calibration requires fixed extrinsics");
+				if (vertexE->fixed && !vertexE->intrinsicDofs) continue;
 				if (vertexE->edges.empty()) continue;
 				// Require at least one connected edge with a non-fixed landmark so
 				// the ext iP participates in the Schur complement structure
@@ -410,7 +437,25 @@ public:
 						break;
 					}
 				}
-				if (!hasUnfixedLandmarkEdge) continue;
+				if (!hasUnfixedLandmarkEdge && !intrinsicDofs_) continue;
+				if (intrinsicDofs_)
+				{
+					vertexE->iP = numP;
+					verticesEJoint_.push_back(vertexE);
+					initialIntrinsics_.emplace(vertexE, vertexE->intrinsics);
+					// Additive increments use one Schur block for K and one for distortion.
+					// Storing them with the active poses includes them in LM push/pop.
+					const double zero[5] = {};
+					for (int j = 0; j < (intrinsicDofs_ == 8 ? 2 : 1); ++j)
+					{
+						qs_.emplace_back(zero);
+						ts_.emplace_back(zero);
+						cameras_.emplace_back(zero);
+						++numP;
+						++numExt;
+					}
+					continue;
+				}
 
 				vertexE->iP = numP++;
 				verticesEJoint_.push_back(vertexE);
@@ -512,7 +557,14 @@ public:
 			if (!vertexP->fixed && !vertexL->fixed)
 				HplBlockPos_.push_back({ vertexP->iP, vertexL->iL, edgeId });
 
-			if (!vertexP->fixed || !vertexL->fixed)
+			if (e->vertexE && (e->vertexE->intrinsicDofs || e->vertexE->iP >= 0))
+			{
+				auto it = vertexMapE.find(e->vertexE->id);
+				if (it == vertexMapE.end() || it->second != e->vertexE)
+					throw std::invalid_argument("unregistered camera vertex");
+			}
+			const bool calibrate = e->vertexE && e->vertexE->intrinsicDofs;
+			if (!vertexP->fixed || !vertexL->fixed || calibrate)
 			{
 				baseEdges_.push_back(e);
 				measurements2D_.emplace_back(e->measurement.data());
@@ -546,30 +598,38 @@ public:
 				// connected extrinsics vertex participates in the joint solve.
 				// Default EDGE_FLAG_FIXED_E is set unless we establish an ext slot.
 				flag |= EDGE_FLAG_FIXED_E;
-					int iPExt = -1;
-					int extDedupSlot = -1;
-					if (extJoint_ && e->vertexE != nullptr && !e->vertexE->fixed && e->vertexE->iP >= 0)
-					{
-						iPExt = e->vertexE->iP;
-						flag &= static_cast<uint8_t>(~EDGE_FLAG_FIXED_E);
-						if (!vertexL->fixed)
-						{
-							const auto key = std::make_pair(iPExt, vertexL->iL);
-							auto [it, inserted] = ext_dedup_map.insert({ key, static_cast<int>(ext_dedup_map.size()) });
-							extDedupSlot = it->second;
-							if (inserted)
-								HplBlockPos_.push_back({ iPExt, vertexL->iL, -1 /* patched below */ });
-						}
-					}
-					edgeFlags_.push_back(flag);
-					edge2ExtIP_.push_back(iPExt);
-					edge2HscPE_.push_back(-1);
-					edge_to_ext_dedup_slot_.push_back(extDedupSlot);
+				const auto cameraSlot = [&](int row) {
+					if (row < 0 || vertexL->fixed) return -1;
+					const auto key = std::make_pair(row, vertexL->iL);
+					auto [it, inserted] = ext_dedup_map.emplace(key, static_cast<int>(ext_dedup_map.size()));
+					if (inserted)
+						HplBlockPos_.push_back({ row, vertexL->iL, -1 });
+					return it->second;
+				};
+				const int iPExt = e->vertexE ? e->vertexE->iP : -1;
+				if (iPExt >= 0)
+					flag &= static_cast<uint8_t>(~EDGE_FLAG_FIXED_E);
+				const int extDedupSlot = cameraSlot(iPExt);
+				if (intrinsicDofs_ == 8)
+					distortionHpl_.push_back(iPExt >= 0 ? cameraSlot(iPExt + 1) : -1);
+				edgeFlags_.push_back(flag);
+				edge2ExtIP_.push_back(iPExt);
+				edge2HscPE_.push_back(-1);
+				edge_to_ext_dedup_slot_.push_back(extDedupSlot);
 
 				// Per-edge distortion coefficients (Kannala-Brandt equidistant model).
 				{
 					Vec4d dist;
-					if (e->hasDistortion) {
+					if (calibrate)
+					{
+						const auto& k = e->vertexE->intrinsics;
+						for (int i = 0; i < 4; ++i)
+						{
+							edge_cameras_.back()[i] = ScalarCast(k[i]);
+							dist[i] = ScalarCast(k[4 + i]);
+						}
+					}
+					else if (e->hasDistortion) {
 						dist[0] = ScalarCast(e->distortion[0]);
 						dist[1] = ScalarCast(e->distortion[1]);
 						dist[2] = ScalarCast(e->distortion[2]);
@@ -693,6 +753,43 @@ public:
 		const auto t1 = std::chrono::steady_clock::now();
 		trace_cuda_ba("solver initialize end");
 		profItems_[PROF_ITEM_INITIALIZE] += get_duration(t0, t1);
+	}
+
+	// Resolve direct body / calibration and K / distortion products. A fixed
+	// body has no Schur row, but still contributes to the camera normal matrix.
+	void buildCameraCrossBlocks(int count)
+	{
+		const auto outer = Hsc_.outerIndices();
+		const auto inner = Hsc_.innerIndices();
+		const auto cross = [&](int row, int col) {
+			const auto end = inner + outer[row + 1];
+			const auto it = std::lower_bound(inner + outer[row], end, col);
+			if (it == end || *it != col)
+				throw std::logic_error("missing camera Schur cross block");
+			return static_cast<int>(it - inner);
+		};
+		std::vector<int> distortionSlots, hpl;
+		if (intrinsicDofs_ == 8)
+		{
+			distortionSlots.resize(3 * count, -1);
+			hpl.resize(d_edge2Hpl_.size());
+			d_edge2Hpl_.download(hpl.data());
+		}
+		for (int e = 0; e < count; ++e)
+		{
+			const int k = edge2ExtIP_[e];
+			if (k < 0) continue;
+			const int body = edge2PL_[e].P;
+			if (body < numBody_)
+				edge2HscPE_[e] = cross(body, k);
+			if (intrinsicDofs_ != 8) continue;
+			const int slot = distortionHpl_[e];
+			if (slot >= 0) distortionSlots[3 * e] = hpl[count + slot];
+			if (body < numBody_) distortionSlots[3 * e + 1] = cross(body, k + 1);
+			distortionSlots[3 * e + 2] = cross(k, k + 1);
+		}
+		if (!distortionSlots.empty())
+			d_distortionSlots_.assign(distortionSlots.size(), distortionSlots.data());
 	}
 
 	void buildStructure()
@@ -874,51 +971,8 @@ public:
 				// vertices after active body pose vertices, so body/ext cross terms always
 				// live in the upper-triangular Hsc structure at row=min(iP, iPExt), col=max(...).
 				edge2HscPE_.assign(static_cast<size_t>(nedges_total), -1);
-				int missingHscPECount = 0;
-				if (extJoint_)
-				{
-					const int* hscOuter = Hsc_.outerIndices();
-					const int* hscInner = Hsc_.innerIndices();
-					for (int edge_idx = 0; edge_idx < nedges_total; ++edge_idx)
-					{
-						const int iPExt = edge2ExtIP_[edge_idx];
-						if (iPExt < 0)
-							continue;
-
-						const int iPBody = edge2PL_[edge_idx].P;
-						if (iPBody < 0 || iPBody == iPExt)
-							continue;
-
-						const int row = std::min(iPBody, iPExt);
-						const int col = std::max(iPBody, iPExt);
-						for (int hidx = hscOuter[row]; hidx < hscOuter[row + 1]; ++hidx)
-						{
-							if (hscInner[hidx] == col)
-							{
-								edge2HscPE_[edge_idx] = hidx;
-								break;
-							}
-						}
-						// 探索失敗を無言で -1 のまま通すと、その edge の Jp^T Omega Je が
-						// HscDirect へ積まれずに消える。Hpp / bp には ext 寄与が入るので
-						// Schur 系が右辺と整合しなくなるが、溢れないので他に検出手段が無い。
-						// sparse_block_matrix.cpp 側で固定 landmark 経由の cross block も
-						// seed しているので、ここが失敗するなら構造側の想定漏れである。
-						if (edge2HscPE_[edge_idx] < 0)
-						{
-							++missingHscPECount;
-						}
-					}
-				}
-				if (missingHscPECount > 0)
-				{
-					trace_cuda_ba(
-						"WARNING joint-ext edge without Hschur cross block: count=" +
-						std::to_string(missingHscPECount) +
-						", numBody=" + std::to_string(numBody_) +
-						", numExt=" + std::to_string(numExt_) +
-						" (contribution silently dropped)");
-				}
+				if (extJoint_ && numExt_ > 0)
+					buildCameraCrossBlocks(nedges_total);
 				d_edge2HscPE_.assign(static_cast<size_t>(nedges_total), edge2HscPE_.data());
 				d_edge2HscPE2D_.map(nedges2D_, d_edge2HscPE_.data());
 				d_edge2HscPE3D_.map(nedges3D_, d_edge2HscPE_.data() + nedges2D_);
@@ -988,6 +1042,11 @@ public:
 
 		// upload per-edge camera intrinsics to device memory
 		d_edge_cameras_2D_.assign(nedges2D_, edge_cameras_.data());
+		if (intrinsicDofs_)
+		{
+			d_originalCameras_.assign(nedges2D_, edge_cameras_.data());
+			d_originalDistortions_.assign(nedges2D_, distortions_.data());
+		}
 		d_edge_cameras_3D_.assign(nedges3D_, edge_cameras_.data() + nedges2D_);
 		d_relativePoseEdge2P_.assign(nRelativePoseEdges_, relativePoseEdge2P_.data());
 		d_relativePoseInfos_.assign(nRelativePoseEdges_, relativePoseInfos_.data());
@@ -1073,6 +1132,12 @@ public:
 	{
 		if (!extJoint_ || numExt_ == 0)
 			return;
+		if (intrinsicDofs_)
+		{
+			gpu::syncIntrinsicsToPerEdge(d_qs_, d_edge2ExtIP2D_, d_originalCameras_,
+				d_originalDistortions_, d_edge_cameras_2D_, d_distortions_2D_, intrinsicDofs_, nedges2D_);
+			return;
+		}
 		gpu::syncExtSolutionToPerEdge(d_qs_, d_ts_, d_edge2ExtIP2D_, d_q_exts_2D_, d_t_exts_2D_, nedges2D_);
 		gpu::syncExtSolutionToPerEdge(d_qs_, d_ts_, d_edge2ExtIP3D_, d_q_exts_3D_, d_t_exts_3D_, nedges3D_);
 	}
@@ -1174,7 +1239,8 @@ public:
 			}
 
 			gpu::constructQuadraticForm(d_Xcs2D_, d_qs_, d_cameras_, d_errors2D_, d_omegas2D_, d_edge2PL2D_,
-				d_edge2Hpl2D_, d_edge2HplExt2D_, d_edge2ExtIP2D_, d_edge2HscPE2D_, d_edgeFlags2D_, d_q_exts_2D_, d_t_exts_2D_, d_distortions_2D_, d_edge_cameras_2D_, kernels_[0], d_Hpp_, d_bp_, d_Hll_, d_bl_, d_Hpl_, d_HscDirect_, d_Hpp_int_ext_ptr, d_bp_int_ext_ptr, d_Hll_int_ptr, d_bl_int_ptr, d_HscDirect_int_ptr, d_Hpl_ext_int_ptr);
+				d_edge2Hpl2D_, d_edge2HplExt2D_, d_edge2ExtIP2D_, d_edge2HscPE2D_, d_edgeFlags2D_, d_q_exts_2D_, d_t_exts_2D_, d_distortions_2D_, d_edge_cameras_2D_, kernels_[0], d_Hpp_, d_bp_, d_Hll_, d_bl_, d_Hpl_, d_HscDirect_, d_Hpp_int_ext_ptr, d_bp_int_ext_ptr, d_Hll_int_ptr, d_bl_int_ptr, d_HscDirect_int_ptr, d_Hpl_ext_int_ptr,
+				intrinsicDofs_, intrinsicDofs_ == 8 ? d_distortionSlots_.data() : nullptr);
 
 			gpu::constructQuadraticForm(d_Xcs3D_, d_qs_, d_cameras_, d_errors3D_, d_omegas3D_, d_edge2PL3D_,
 				d_edge2Hpl3D_, d_edge2HplExt3D_, d_edge2ExtIP3D_, d_edge2HscPE3D_, d_edgeFlags3D_, d_q_exts_3D_, d_t_exts_3D_, d_edge_cameras_3D_, kernels_[1], d_Hpp_, d_bp_, d_Hll_, d_bl_, d_Hpl_, d_HscDirect_, d_Hpp_int_ext_ptr, d_bp_int_ext_ptr, d_Hll_int_ptr, d_bl_int_ptr, d_HscDirect_int_ptr, d_Hpl_ext_int_ptr);
@@ -1222,6 +1288,7 @@ public:
 		profItems_[PROF_ITEM_BUILD_SYSTEM] += get_duration(t0, t1);
 	}
 
+	bool calibrating() const { return intrinsicDofs_ != 0; }
 	bool deterministicAccum() const { return deterministicAccum_; }
 
 	void setDeterministicAccum(bool enabled)
@@ -1233,7 +1300,7 @@ public:
 	// the LM lambda seed. Runs every LM iteration (after each buildSystem).
 	void applyExtPriorIfEnabled()
 	{
-		if (extJoint_ && numExt_ > 0)
+		if (!intrinsicDofs_ && extJoint_ && numExt_ > 0)
 		{
 			gpu::addExtPrior(d_Hpp_, numBody_, numExt_,
 				ScalarCast(kExtPriorLambdaRot), ScalarCast(kExtPriorLambdaTrans));
@@ -1364,7 +1431,9 @@ public:
 	{
 		const auto t0 = get_time_point();
 
-		if (extJoint_ && numExt_ > 0)
+		if (intrinsicDofs_)
+			gpu::updateIntrinsics(d_xp_, d_qs_, d_ts_, numBody_, intrinsicDofs_);
+		else if (extJoint_ && numExt_ > 0)
 		{
 			// Joint mode: body slots update normally; ext slots get per-iteration
 			// clamping inside the kernel.
@@ -1471,12 +1540,20 @@ public:
 			ts_[i].copyTo(verticesP_[i]->t.data());
 		}
 
-		// Ext joint slots: qs_[nActiveBody..nActiveBody+nExt) ↔ verticesEJoint_[0..nExt).
-		for (size_t i = 0; i < nExt && i < verticesEJoint_.size(); i++)
+		for (auto camera : verticesEJoint_)
 		{
-			const size_t qIdx = nActiveBody + i;
-			qs_[qIdx].copyTo(verticesEJoint_[i]->q.coeffs().data());
-			ts_[qIdx].copyTo(verticesEJoint_[i]->t.data());
+			const int k = camera->iP;
+			if (!intrinsicDofs_)
+			{
+				qs_[k].copyTo(camera->q.coeffs().data());
+				ts_[k].copyTo(camera->t.data());
+				continue;
+			}
+			camera->intrinsics = initialIntrinsics_.at(camera);
+			gpu::applyIntrinsicCorrection(camera->intrinsics.data(), qs_[k], intrinsicDofs_);
+			if (intrinsicDofs_ == 8)
+				for (int j = 0; j < 4; ++j)
+					camera->intrinsics[4 + j] += 0.001 * qs_[k + 1][j];
 		}
 
 		// Fixed body poses (pinned at start): qs_[nActiveBody+nExt..qs_.size())
@@ -1615,6 +1692,12 @@ private:
 	// Joint-mode extrinsics optimization bookkeeping (Option A).
 		int numBody_;            //!< number of unfixed body pose vertices (iP in [0, numBody_))
 		int numExt_;             //!< number of unfixed ext vertices (iP in [numBody_, numBody_+numExt_))
+		int intrinsicDofs_ = 0;
+		std::vector<int> distortionHpl_;
+		std::map<ExtrinsicsVertex*, std::array<double, 8>> initialIntrinsics_;
+		GpuVec1i d_distortionSlots_;
+		GpuVec5d d_originalCameras_;
+		GpuVec4d d_originalDistortions_;
 		bool extJoint_;          //!< TRIORB_OPTIMIZE_EXTRINSICS_JOINT=1 and unfixed ext vertices present
 		int nExtHplBlocks_;      //!< number of unique (iP_ext, iL) pairs contributing to Hpl
 		std::vector<int> edge2ExtIP_;                  //!< per-edge iP of ext vertex (-1 if absent/fixed)
@@ -2066,6 +2149,7 @@ public:
 
 			int q = 0;
 			double rho = -1;
+			bool finiteTrial = false;
 			for (; q < maxq && rho < 0; q++)
 			{
 				// Stop before lambda stops being representable in `Scalar`; past that
@@ -2113,6 +2197,7 @@ public:
 				const double Fhat = solver_.computeErrors(&visualFhat, &relativePoseFhat);
 				const double scale = solver_.computeScale(lambda) + 1e-3;
 				rho = (F - Fhat) / scale;
+				finiteTrial |= std::isfinite(rho) && std::isfinite(Fhat) && std::isfinite(scale);
 				trace_cuda_ba("optimize rho evaluated: iteration=" + std::to_string(iteration) +
 					", attempt=" + std::to_string(q) +
 					", Fhat=" + std::to_string(Fhat) +
@@ -2144,6 +2229,8 @@ public:
 				}
 			}
 
+			if (solver_.calibrating() && !finiteTrial)
+				throw std::runtime_error("camera calibration has no finite LM trial");
 			stats_.push_back({ iteration, F, visualF, relativePoseF });
 
 			if (q == maxq || rho <= 0 || !std::isfinite(lambda))

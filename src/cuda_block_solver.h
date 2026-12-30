@@ -106,7 +106,8 @@ void constructQuadraticForm(const GpuVec3d& Xcs, const GpuVec4d& qs, const GpuVe
 	long long* Hll_int_raw = nullptr,
 	long long* bl_int_raw = nullptr,
 	long long* HscDirect_int_raw = nullptr,
-	long long* Hpl_ext_int_raw = nullptr);
+	long long* Hpl_ext_int_raw = nullptr,
+	int intrinsicDofs = 0, const int* distortionSlots = nullptr);
 
 void constructQuadraticForm(const GpuVec3d& Xcs, const GpuVec4d& qs, const GpuVec5d& cameras, const GpuVec3d& errors,
 	const GpuVec1d& omegas, const GpuVec2i& edge2PL, const GpuVec1i& edge2Hpl, const GpuVec1i& edge2HplExt,
@@ -190,6 +191,29 @@ void fillEdge2HplExtSentinel(GpuVec1i& edge2HplExt, int nedges_total);
 // Edges with edge2ExtIP[iE] < 0 (fixed or decoupled) keep their existing per-edge values.
 void syncExtSolutionToPerEdge(const GpuVec4d& qs, const GpuVec3d& ts,
 	const GpuVec1i& edge2ExtIP, GpuVec4d& q_exts, GpuVec3d& t_exts, int nedges);
+
+// Three variables preserve fx - fy by sharing the focal correction in pixels.
+HOST_DEVICE int focalYColumn(int dofs) { return dofs == 3 ? 2 : 3; }
+
+// Scatter the same correction into the GPU edge and the returned camera.
+template <typename T>
+HOST_DEVICE void applyIntrinsicCorrection(T* camera, const Vec4d& correction, int dofs)
+{
+	camera[2] += correction[0];
+	camera[3] += correction[1];
+	if (dofs >= 3)
+	{
+		camera[0] += correction[2];
+		camera[1] += correction[focalYColumn(dofs)];
+	}
+}
+
+// Use the shared camera slots for additive intrinsics instead of SE(3).
+void updateIntrinsics(const GpuPx1BlockVec& xp, GpuVec4d& qs, GpuVec3d& ts,
+	int numBody, int intrinsicDofs);
+void syncIntrinsicsToPerEdge(const GpuVec4d& qs, const GpuVec1i& edge2ExtIP,
+	const GpuVec5d& originalCameras, const GpuVec4d& originalDistortions,
+	GpuVec5d& cameras, GpuVec4d& distortions, int intrinsicDofs, int nedges);
 
 // Apply a prior (λ_rot on rotation dof, λ_trans on translation dof) to the
 // diagonal of Hpp[iP] for iP ∈ [numBody, numBody+numExt).

@@ -17,6 +17,7 @@ limitations under the License.
 #ifndef __CUDA_BUNDLE_ADJUSTMENT_TYPES_H__
 #define __CUDA_BUNDLE_ADJUSTMENT_TYPES_H__
 
+#include <array>
 #include <vector>
 #include <string>
 #include <map>
@@ -323,6 +324,11 @@ struct ExtrinsicsVertex
 	Translation t;           //!< translation component.
 	bool fixed;              //!< if true, the state variables are fixed during optimization.
 	int id;                  //!< ID of the vertex (external).
+	// A camera can refine either its rigid transform or its shared monocular
+	// calibration. 2 = center, 3 adds a common focal correction in pixels,
+	// 4 uses independent fx/fy corrections, and 8 also estimates k1..k4.
+	int intrinsicDofs = 0;
+	std::array<double, 8> intrinsics{};  //!< fx, fy, cx, cy, k1, k2, k3, k4
 	int iE;                  //!< legacy enumeration index (kept for diagnostic use).
 	int iP;                  //!< slot in the unified verticesP_ array (body poses first, ext after). -1 when fixed.
 	Set<BaseEdge*> edges;    //!< connected edges.

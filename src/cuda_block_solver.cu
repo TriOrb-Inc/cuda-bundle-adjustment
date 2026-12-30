@@ -56,6 +56,8 @@ using Lx1BlockPtr = BlockPtr<Scalar, LDIM, 1>;
 // Constants
 ////////////////////////////////////////////////////////////////////////////////////
 constexpr int BLOCK_ACTIVE_ERRORS = 512;
+// Keep the camera and body paths within the register budget of this launch.
+constexpr int BLOCK_QUADRATIC_FORM = 512;
 
 // Error value reported for a block whose residuals came out non-finite.
 // Large enough that LM can never mistake it for progress, small enough that
@@ -1145,8 +1147,11 @@ __global__ void computeActiveErrorsKernel(int nedges, const Vec4d* qs, const Vec
 	}
 }
 
+#include "camera_calibration.cuh"
+
 template <int MDIM, int RK_TYPE>
-__global__ void constructQuadraticFormKernel(int nedges, const Vec3d* Xcs, const Vec4d* qs, const Vec5d* cameras, const Vecxd<MDIM>* errors,
+__global__ void __launch_bounds__(BLOCK_QUADRATIC_FORM)
+constructQuadraticFormKernel(int nedges, const Vec3d* Xcs, const Vec4d* qs, const Vec5d* cameras, const Vecxd<MDIM>* errors,
 	const Scalar* omegas, const Vec2i* edge2PL, const int* edge2Hpl, const int* edge2HplExt, const int* edge2ExtIP, const int* edge2HscPE,
 	const uint8_t* flags, RobustKernelFunc<RK_TYPE> robustKernel,
 	PxPBlockPtr Hpp, Px1BlockPtr bp, LxLBlockPtr Hll, Lx1BlockPtr bl, PxLBlockPtr Hpl, PxPBlockPtr HscDirect,
@@ -1178,7 +1183,8 @@ __global__ void constructQuadraticFormKernel(int nedges, const Vec3d* Xcs, const
 	long long* Hll_int_raw = nullptr,
 	long long* bl_int_raw = nullptr,
 	long long* HscDirect_int_raw = nullptr,
-	long long* Hpl_ext_int_raw = nullptr)
+	long long* Hpl_ext_int_raw = nullptr,
+	int intrinsicDofs = 0, const int* distortionSlots = nullptr)
 {
 	using Vecmd = Vecxd<MDIM>;
 
@@ -1301,18 +1307,29 @@ __global__ void constructQuadraticFormKernel(int nedges, const Vec3d* Xcs, const
 		MatTMulMat<PDIM, MDIM, LDIM, ASSIGN>(JP, JL, Hpl.at(edge2Hpl[iE]), omega);
 	}
 
-	// Joint ext contribution. JE has the same shape as JP_body but is anchored
-	// on the ext vertex. JE = [Jpe · (-[Xc×]), Jpe] where Xc is the point in
-	// the camera-optical frame (post-extrinsics). The existing
-	// computeJacobiansExact*() kernels already produce Jpe internally; recompute
-	// here using Xc directly. JE drops Rb from the chain because the ext Jacobian
-	// is w.r.t. perturbation of camera_from_body, not body_from_world.
-		if (!(flag & EDGE_FLAG_FIXED_E))
-		{
-			const int iPExt = edge2ExtIP[iE];
-			const int hplExtSlot = edge2HplExt[iE];
-			const int hscPESlot = edge2HscPE[iE];
+	if ((flag & EDGE_FLAG_FIXED_E) || edge2ExtIP[iE] < 0)
+		return;
 
+	const int slot = edge2ExtIP[iE];
+	CameraNormalEquation<MDIM> cameraSystem{
+		Hpp, HscDirect, bp, Hpl, Hpp_int_ext_raw, HscDirect_int_raw, bp_int_ext_raw, Hpl_ext_int_raw, omega};
+	if (MDIM == 2 && intrinsicDofs > 0)
+	{
+		Scalar JK[2 * PDIM] = {}, JD[2 * PDIM] = {};
+		intrinsicJacobians(Xc, camera, distortions ? distortions + iE : nullptr,
+			intrinsicDofs, MatView2x6d(JK), MatView2x6d(JD));
+		cameraSystem.add(slot, edge2HplExt[iE], edge2HscPE[iE], flag, JK, JP, JL, error.data);
+		if (intrinsicDofs == 8)
+		{
+			const int* slots = distortionSlots + 3 * iE;
+			cameraSystem.add(slot + 1, slots[0], slots[1], flag, JD, JP, JL, error.data);
+			cameraSystem.addDirect(slots[2], JK, JD);
+		}
+		return;
+	}
+
+	// The SE(3) extrinsics Jacobian uses the optical-frame point directly.
+	{
 		// Recompute Jpe locally. We need the camera-frame projection Jacobian
 		// J_pi (2x3 or 3x3) multiplied by R_ext (3x3). The same quantities are
 		// derived inside computeJacobiansExact, but we recompute them here to
@@ -1417,77 +1434,7 @@ __global__ void constructQuadraticFormKernel(int nedges, const Vec3d* Xcs, const
 			JEview(r, 5) = Jpi[r * 3 + 2];
 		}
 
-			if (iPExt >= 0)
-			{
-				if (Hpp_int_ext_raw != nullptr)
-				{
-					// Option 4 Phase 2: deterministic accumulation for the
-					// `Hpp.at(iPExt)` block. The int64 buffer is laid out
-					// identically to `Hpp` (PDIM * PDIM scalars per slot), so
-					// `iPExt * PDIM * PDIM` gives the start of this slot.
-					MatTMulMatDet<PDIM, MDIM, PDIM>(JE, JE,
-						Hpp_int_ext_raw + iPExt * (PDIM * PDIM), omega);
-				}
-				else
-				{
-					MatTMulMat<PDIM, MDIM, PDIM, ACCUM_ATOMIC>(JE, JE, Hpp.at(iPExt), omega);
-				}
-				if (bp_int_ext_raw != nullptr)
-				{
-					// Option 4 Phase 3a: deterministic accumulation for the
-					// `bp.at(iPExt)` vector. The int64 buffer is laid out
-					// identically to `bp` (PDIM scalars per slot), so
-					// `iPExt * PDIM` gives the start of this slot.
-					MatTMulVecDet<PDIM, MDIM>(JE, error.data,
-						bp_int_ext_raw + iPExt * PDIM, omega);
-				}
-				else
-				{
-					MatTMulVec<PDIM, MDIM, ACCUM_ATOMIC>(JE, error.data, bp.at(iPExt), omega);
-				}
-			}
-			if (!(flag & EDGE_FLAG_FIXED_P) && hscPESlot >= 0)
-			{
-				// Option 4 Phase 3d: deterministic accumulation for the direct
-				// body×ext Schur cross-block `HscDirect.at(hscPESlot)`. The
-				// int64 buffer is laid out identically to `HscDirect.values()`
-				// (PDIM*PDIM scalars per slot), so `hscPESlot * (PDIM*PDIM)`
-				// gives the start of this slot. Multiple edges may share the
-				// same (iP, iPExt) slot when they project to the same
-				// keyframe / camera pair.
-				if (HscDirect_int_raw != nullptr)
-				{
-					MatTMulMatDet<PDIM, MDIM, PDIM>(JP, JE,
-						HscDirect_int_raw + hscPESlot * (PDIM * PDIM), omega);
-				}
-				else
-				{
-					MatTMulMat<PDIM, MDIM, PDIM, ACCUM_ATOMIC>(JP, JE, HscDirect.at(hscPESlot), omega);
-				}
-			}
-			if (hplExtSlot >= 0 && !(flag & EDGE_FLAG_FIXED_L))
-			{
-				// Multiple edges may share the same (iP_ext, iL) Hpl slot.
-				// Option 4 Phase 3e: route this accumulation through the int64
-				// fixed-point path when `Hpl_ext_int_raw` is non-null. The
-				// mirror buffer shares the full `Hpl.values()` layout
-				// (`nnz * PDIM * LDIM` scalars) so `hplExtSlot * PDIM * LDIM`
-				// gives the slot offset. Body Hpl slots are handled by the
-				// ASSIGN branch above and are never touched through this
-				// pointer. The caller invokes
-				// `convertFixedPointHplExtSlots()` after the accumulation
-				// kernel to write only the ext dedup slots back to the
-				// double `Hpl` buffer, leaving body ASSIGN values intact.
-				if (Hpl_ext_int_raw != nullptr)
-				{
-					MatTMulMatDet<PDIM, MDIM, LDIM>(JE, JL,
-						Hpl_ext_int_raw + hplExtSlot * (PDIM * LDIM), omega);
-				}
-				else
-				{
-					MatTMulMat<PDIM, MDIM, LDIM, ACCUM_ATOMIC>(JE, JL, Hpl.at(hplExtSlot), omega);
-				}
-			}
+		cameraSystem.add(slot, edge2HplExt[iE], edge2HscPE[iE], flag, JE, JP, JL, error.data);
 	}
 }
 
@@ -1803,11 +1750,19 @@ __global__ void schurComplementPostKernel(int cols, LxLBlockPtr invHll, Lx1Block
 	MatMulVec<3, 3>(invHll.at(colId), cl, xl.at(colId));
 }
 
-__global__ void updatePosesKernel(int size, Px1BlockPtr xp, Vec4d* qs, Vec3d* ts)
+__global__ void updatePosesKernel(int size, Px1BlockPtr xp, Vec4d* qs, Vec3d* ts, int numBody, int intrinsicDofs)
 {
 	const int i = blockIdx.x * blockDim.x + threadIdx.x;
 	if (i >= size)
 		return;
+
+	if (i >= numBody)
+	{
+		const int active = intrinsicDofs < 4 ? intrinsicDofs : 4;
+		for (int k = 0; k < active; ++k)
+			qs[i][k] += xp.at(i)[k];
+		return;
+	}
 
 	Vec4d expq;
 	Vec3d expt;
@@ -2634,13 +2589,13 @@ void constructQuadraticForm_(const GpuVec3d& Xcs, const GpuVec4d& qs, const GpuV
 	long long* Hll_int_raw,
 	long long* bl_int_raw,
 	long long* HscDirect_int_raw,
-	long long* Hpl_ext_int_raw)
+	long long* Hpl_ext_int_raw, int intrinsicDofs, const int* distortionSlots)
 {
 	const auto& errors = _errors.getRef<Vecxd<MDIM>>();
 	const RobustKernelFunc<RK_TYPE> robustKernel(robustDelta);
 
 	const int nedges = errors.ssize();
-	const int block = 512;
+	const int block = BLOCK_QUADRATIC_FORM;
 	const int grid = divUp(nedges, block);
 
 	if (nedges <= 0)
@@ -2654,7 +2609,7 @@ void constructQuadraticForm_(const GpuVec3d& Xcs, const GpuVec4d& qs, const GpuV
 
 	constructQuadraticFormKernel<MDIM, RK_TYPE><<<grid, block>>>(nedges, Xcs, qs, cameras, errors, omegas,
 		edge2PL, edge2Hpl, edge2HplExt, edge2ExtIP, edge2HscPE, flags, robustKernel, Hpp, bp, Hll, bl, Hpl, HscDirect,
-		q_exts, t_exts, d_dist_ptr, d_edge_camera_ptr, Hpp_int_ext_raw, bp_int_ext_raw, Hll_int_raw, bl_int_raw, HscDirect_int_raw, Hpl_ext_int_raw);
+		q_exts, t_exts, d_dist_ptr, d_edge_camera_ptr, Hpp_int_ext_raw, bp_int_ext_raw, Hll_int_raw, bl_int_raw, HscDirect_int_raw, Hpl_ext_int_raw, intrinsicDofs, distortionSlots);
 	CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2662,7 +2617,7 @@ using ConstructQuadraticFormFunc = void(*)(const GpuVec3d&, const GpuVec4d&, con
 	const GpuVec1d&, const GpuVec2i&, const GpuVec1i&, const GpuVec1i&, const GpuVec1i&, const GpuVec1i&, const GpuVec1b&,
 	const GpuVec4d&, const GpuVec3d&, const GpuVec4d&, const GpuVec5d&, Scalar,
 	GpuPxPBlockVec&, GpuPx1BlockVec&, GpuLxLBlockVec&, GpuLx1BlockVec&, GpuHplBlockMat&, GpuHscBlockMat&,
-	long long*, long long*, long long*, long long*, long long*, long long*);
+	long long*, long long*, long long*, long long*, long long*, long long*, int, const int*);
 
 static ConstructQuadraticFormFunc constructQuadraticFormFuncs[6] =
 {
@@ -2687,10 +2642,12 @@ void constructQuadraticForm(const GpuVec3d& Xcs, const GpuVec4d& qs, const GpuVe
 	long long* Hll_int_raw,
 	long long* bl_int_raw,
 	long long* HscDirect_int_raw,
-	long long* Hpl_ext_int_raw)
+	long long* Hpl_ext_int_raw, int intrinsicDofs, const int* distortionSlots)
 {
+	if (intrinsicDofs == 8 && errors.size() && !distortionSlots)
+		throw std::invalid_argument("Missing camera distortion block indices");
 	auto func = constructQuadraticFormFuncs[0 + kernel.type];
-	func(Xcs, qs, cameras, errors, omegas, edge2PL, edge2Hpl, edge2HplExt, edge2ExtIP, edge2HscPE, flags, q_exts, t_exts, distortions, edge_cameras, kernel.delta, Hpp, bp, Hll, bl, Hpl, HscDirect, Hpp_int_ext_raw, bp_int_ext_raw, Hll_int_raw, bl_int_raw, HscDirect_int_raw, Hpl_ext_int_raw);
+	func(Xcs, qs, cameras, errors, omegas, edge2PL, edge2Hpl, edge2HplExt, edge2ExtIP, edge2HscPE, flags, q_exts, t_exts, distortions, edge_cameras, kernel.delta, Hpp, bp, Hll, bl, Hpl, HscDirect, Hpp_int_ext_raw, bp_int_ext_raw, Hll_int_raw, bl_int_raw, HscDirect_int_raw, Hpl_ext_int_raw, intrinsicDofs, distortionSlots);
 }
 
 void constructQuadraticForm(const GpuVec3d& Xcs, const GpuVec4d& qs, const GpuVec5d& cameras, const GpuVec3d& errors,
@@ -2710,7 +2667,7 @@ void constructQuadraticForm(const GpuVec3d& Xcs, const GpuVec4d& qs, const GpuVe
 	// 3D (stereo) path: no distortion support, pass empty GpuVec4d
 	static GpuVec4d empty_distortions;
 	auto func = constructQuadraticFormFuncs[3 + kernel.type];
-	func(Xcs, qs, cameras, errors, omegas, edge2PL, edge2Hpl, edge2HplExt, edge2ExtIP, edge2HscPE, flags, q_exts, t_exts, empty_distortions, edge_cameras, kernel.delta, Hpp, bp, Hll, bl, Hpl, HscDirect, Hpp_int_ext_raw, bp_int_ext_raw, Hll_int_raw, bl_int_raw, HscDirect_int_raw, Hpl_ext_int_raw);
+	func(Xcs, qs, cameras, errors, omegas, edge2PL, edge2Hpl, edge2HplExt, edge2ExtIP, edge2HscPE, flags, q_exts, t_exts, empty_distortions, edge_cameras, kernel.delta, Hpp, bp, Hll, bl, Hpl, HscDirect, Hpp_int_ext_raw, bp_int_ext_raw, Hll_int_raw, bl_int_raw, HscDirect_int_raw, Hpl_ext_int_raw, 0, nullptr);
 }
 
 template <int MDIM>
@@ -2972,12 +2929,29 @@ void schurComplementPost(const GpuLxLBlockVec& invHll, const GpuLx1BlockVec& bl,
 
 void updatePoses(const GpuPx1BlockVec& xp, GpuVec4d& qs, GpuVec3d& ts)
 {
-	if (!xp.size())
-		return;
+	updateIntrinsics(xp, qs, ts, xp.size(), 0);
+}
 
+void updateIntrinsics(const GpuPx1BlockVec& xp, GpuVec4d& qs, GpuVec3d& ts, int numBody, int intrinsicDofs)
+{
+	if (!xp.size()) return;
 	const int block = 256;
 	const int grid = divUp(xp.size(), block);
-	updatePosesKernel<<<grid, block>>>(xp.size(), xp, qs, ts);
+	updatePosesKernel<<<grid, block>>>(xp.size(), xp, qs, ts, numBody, intrinsicDofs);
+	CUDA_CHECK(cudaGetLastError());
+}
+
+void syncIntrinsicsToPerEdge(const GpuVec4d& qs, const GpuVec1i& edge2ExtIP,
+	const GpuVec5d& originalCameras, const GpuVec4d& originalDistortions,
+	GpuVec5d& cameras, GpuVec4d& distortions, int intrinsicDofs, int nedges)
+{
+	if (nedges <= 0) return;
+	prepareCudaThreadContext();
+	const int block = 256;
+	const int grid = divUp(nedges, block);
+	syncIntrinsicsKernel<<<grid, block>>>(nedges, qs.data(), edge2ExtIP.data(),
+		originalCameras.data(), originalDistortions.data(), cameras.data(),
+		distortions.data(), intrinsicDofs);
 	CUDA_CHECK(cudaGetLastError());
 }
 
