@@ -68,8 +68,10 @@ Call `setMinimumMonocularDepth(depth)` to limit steps that bring a free landmark
 too close to an observing camera. The value is camera-space Z in scene units.
 The default of zero leaves the step unchanged. Each joint pose/landmark trial
 projects the point onto the most violated camera plane using its damped local
-quadratic. Other views can still violate the bound, so validate the final map
-against the observations used by your application.
+quadratic. It then checks all views once more and corrects the largest remaining
+violation. Two passes bound the work per trial but cannot guarantee feasibility
+in every view. Validate the final map against the observations used by your
+application.
 
 ## Limiting pose displacement
 

@@ -3118,14 +3118,19 @@ void projectMonocularDepth(Scalar minDepth, const GpuVec4d& qs, const GpuVec3d& 
 {
 	if (!edges.size() || !inverse.size()) return;
 	planes.resize(inverse.size());
-	planes.fillZero();
-	const int block = 256;
-	selectDepthPlane<<<divUp(edges.size(), block), block>>>(edges.size(), inverse.size(), minDepth,
-		qs, ts, edges, rotations, translations, points, planes);
-	CUDA_CHECK(cudaGetLastError());
-	projectDepthPlane<<<divUp(inverse.size(), block), block>>>(inverse.size(), minDepth, planes,
-		qs, ts, edges, rotations, translations, inverse, points);
-	CUDA_CHECK(cudaGetLastError());
+	// Recheck the other views after correcting the worst depth deficit.
+	// Bound the cost even when the camera planes are incompatible.
+	for (int pass = 0; pass < 2; ++pass)
+	{
+		planes.fillZero();
+		const int block = 256;
+		selectDepthPlane<<<divUp(edges.size(), block), block>>>(edges.size(), inverse.size(), minDepth,
+			qs, ts, edges, rotations, translations, points, planes);
+		CUDA_CHECK(cudaGetLastError());
+		projectDepthPlane<<<divUp(inverse.size(), block), block>>>(inverse.size(), minDepth, planes,
+			qs, ts, edges, rotations, translations, inverse, points);
+		CUDA_CHECK(cudaGetLastError());
+	}
 }
 
 void updateLandmarks(const GpuLx1BlockVec& xl, GpuVec3d& Xws)
