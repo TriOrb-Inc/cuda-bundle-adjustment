@@ -157,7 +157,8 @@ public:
 	/** @brief Limit landmark steps approaching a monocular camera during joint BA.
 	@param depth Finite, nonnegative camera-space Z in scene units. Zero (default)
 	leaves the step unchanged. Throws std::invalid_argument for invalid values.
-	Only the most violated view per free point is projected on each trial.
+	Each trial makes two passes, projecting each free point onto the most
+	violated camera plane in each pass if needed.
 	This does not guarantee feasibility in every view.
 	*/
 	virtual void setMinimumMonocularDepth(double depth) = 0;
